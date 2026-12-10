@@ -1,0 +1,430 @@
+#include "ui/EdgeSensorWindow.h"
+#include "ui/PanelWindow.h"
+#include "ui/TrayIcon.h"
+#include "ole/DropTarget.h"
+#include "core/AppSettings.h"
+#include "core/DisplayMonitors.h"
+#include "core/DropStore.h"
+#include <shlobj.h>
+#include <shellscalingapi.h>
+#include <cwchar>
+#include <filesystem>
+#include <string>
+
+namespace {
+constexpr wchar_t controllerClass[] = L"EdgeShelf.Controller";
+constexpr UINT shortcutId = 1;
+constexpr UINT_PTR awakeTimerId = 2;
+constexpr UINT WM_DWM_COLOR_CHANGED = 0x0320;
+
+struct Application {
+    HWND controller{};
+    DropStore store;
+    PanelWindow panel;
+    EdgeSensorWindow edge;
+    TrayIcon tray;
+    UINT taskbarCreated{};
+    bool left{true}, shortcutRegistered{}, clipboardListening{}, captureClipboardEnabled{true}, keepAwake{};
+    Tab lastTextDropTab{Tab::Notes};
+    ThemeMode themeMode{ThemeMode::Dark};
+    ColorPalette colorPalette{ColorPalette::Obsidian};
+    AwakeMode awakeMode{AwakeMode::Power};
+    HotkeySpec hotkey{MOD_WIN | MOD_SHIFT, 'E'};
+    std::wstring monitorPref{L"Primary"};
+    RECT area{};
+    std::wstring config;
+
+    void layout(HMONITOR monitor) {
+        MONITORINFO mi{sizeof(mi), {}, {}, 0};
+        if (!GetMonitorInfoW(monitor, &mi)) return;
+        area = mi.rcWork;
+        UINT x = 96, y = 96;
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &x, &y);
+        panel.layout(area, x, left);
+        edge.layout(area, x, left);
+    }
+
+    HMONITOR currentMonitor() const {
+        return MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
+    }
+
+    void toggle(bool followPointer) {
+        if (!panel.isOpen()) {
+            if (followPointer && _wcsicmp(monitorPref.c_str(), L"FollowPointer") == 0) {
+                POINT cursor{};
+                GetCursorPos(&cursor);
+                layout(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST));
+            } else {
+                layout(resolveMonitorChoice(monitorPref));
+            }
+        }
+        panel.toggle();
+    }
+
+    bool registerConfiguredHotkey(const HotkeySpec& next) {
+        if (!next.valid()) return false;
+        if (shortcutRegistered) {
+            UnregisterHotKey(controller, shortcutId);
+            shortcutRegistered = false;
+        }
+        if (RegisterHotKey(controller, shortcutId, MOD_NOREPEAT | next.modifiers, next.vk)) {
+            hotkey = next;
+            shortcutRegistered = true;
+            return true;
+        }
+        // Restore previous hotkey if the new one failed
+        if (hotkey.valid()) {
+            shortcutRegistered = RegisterHotKey(controller, shortcutId,
+                MOD_NOREPEAT | hotkey.modifiers, hotkey.vk) != FALSE;
+        }
+        return false;
+    }
+
+    bool readSettings() {
+        PWSTR path{};
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &path))) return false;
+        auto dir = std::filesystem::path(path) / L"EdgeShelf";
+        CoTaskMemFree(path);
+        config = (dir / L"config.ini").wstring();
+        store.setScratchpad(dir / L"scratchpad.txt");
+        store.setPairsPath(dir / L"pairs.json");
+        store.setPinnedPath(dir / L"pinned.json");
+
+        wchar_t dock[32]{}, hotkeyStr[64]{}, monitor[128]{}, textTab[32]{}, themeStr[32]{}, palStr[32]{}, awakeStr[32]{};
+        GetPrivateProfileStringW(L"Panel", L"Dock", L"Left", dock, 32, config.c_str());
+        GetPrivateProfileStringW(L"Panel", L"Hotkey", L"Win+Shift+E", hotkeyStr, 64, config.c_str());
+        GetPrivateProfileStringW(L"Panel", L"Monitor", L"Primary", monitor, 128, config.c_str());
+        GetPrivateProfileStringW(L"Panel", L"LastTextDropTab", L"Notes", textTab, 32, config.c_str());
+        GetPrivateProfileStringW(L"Panel", L"Theme", L"Dark", themeStr, 32, config.c_str());
+        GetPrivateProfileStringW(L"Panel", L"Palette", L"Obsidian", palStr, 32, config.c_str());
+        GetPrivateProfileStringW(L"Panel", L"AwakeMode", L"Power", awakeStr, 32, config.c_str());
+        captureClipboardEnabled = GetPrivateProfileIntW(L"Panel", L"CaptureClipboard", 1, config.c_str()) != 0;
+
+        left = _wcsicmp(dock, L"Right") != 0;
+        monitorPref = monitor;
+        lastTextDropTab = _wcsicmp(textTab, L"Clipboard") == 0 ? Tab::Clipboard : Tab::Notes;
+        themeMode = parseThemeMode(themeStr);
+        colorPalette = parseColorPalette(palStr);
+        awakeMode = parseAwakeMode(awakeStr);
+
+        HotkeySpec parsed{};
+        if (!parseHotkeyString(hotkeyStr, parsed)) parsed = HotkeySpec{MOD_WIN | MOD_SHIFT, 'E'};
+        hotkey = parsed;
+        shortcutRegistered = RegisterHotKey(controller, shortcutId,
+            MOD_NOREPEAT | hotkey.modifiers, hotkey.vk) != FALSE;
+        return true;
+    }
+
+    bool saveSettings() const {
+        std::error_code error;
+        std::filesystem::create_directories(std::filesystem::path(config).parent_path(), error);
+        if (error) return false;
+        const std::wstring hkStr = formatHotkeyString(hotkey);
+        const bool okHk = WritePrivateProfileStringW(L"Panel", L"Hotkey", hkStr.c_str(), config.c_str()) != FALSE;
+        const bool okDock = WritePrivateProfileStringW(L"Panel", L"Dock", left ? L"Left" : L"Right", config.c_str()) != FALSE;
+        const bool okMon = WritePrivateProfileStringW(L"Panel", L"Monitor",
+            monitorPref.empty() ? L"Primary" : monitorPref.c_str(), config.c_str()) != FALSE;
+        const bool okTextTab = WritePrivateProfileStringW(L"Panel", L"LastTextDropTab",
+            lastTextDropTab == Tab::Clipboard ? L"Clipboard" : L"Notes", config.c_str()) != FALSE;
+        const bool okTheme = WritePrivateProfileStringW(L"Panel", L"Theme",
+            themeModeKey(themeMode), config.c_str()) != FALSE;
+        const bool okPal = WritePrivateProfileStringW(L"Panel", L"Palette",
+            paletteKey(colorPalette), config.c_str()) != FALSE;
+        const bool okCap = WritePrivateProfileStringW(L"Panel", L"CaptureClipboard",
+            captureClipboardEnabled ? L"1" : L"0", config.c_str()) != FALSE;
+        const bool okAwake = WritePrivateProfileStringW(L"Panel", L"AwakeMode",
+            awakeModeKey(awakeMode), config.c_str()) != FALSE;
+        return okHk && okDock && okMon && okTextTab && okTheme && okPal && okCap && okAwake;
+    }
+
+    void applyKeepAwake() {
+        KillTimer(controller, awakeTimerId);
+        if (keepAwake) {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            if (awakeMode == AwakeMode::AntiIdle) {
+                SetTimer(controller, awakeTimerId, 45000, nullptr);
+            }
+        } else {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+        panel.syncKeepAwake(keepAwake, awakeMode);
+    }
+
+    void pulseAntiIdle() {
+        if (!keepAwake || awakeMode != AwakeMode::AntiIdle) return;
+        SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        LASTINPUTINFO lii{sizeof(lii)};
+        if (GetLastInputInfo(&lii)) {
+            const DWORD idleMs = GetTickCount() - lii.dwTime;
+            if (idleMs < 30000) return;
+        }
+        INPUT inputs[2]{};
+        inputs[0].type = INPUT_MOUSE;
+        inputs[0].mi.dwFlags = MOUSEEVENTF_MOVE;
+        inputs[0].mi.dx = 1;
+        inputs[1].type = INPUT_MOUSE;
+        inputs[1].mi.dwFlags = MOUSEEVENTF_MOVE;
+        inputs[1].mi.dx = -1;
+        SendInput(2, inputs, sizeof(INPUT));
+    }
+
+    void captureClipboard() {
+        if (!captureClipboardEnabled) return;
+        const HWND clipOwner = GetClipboardOwner();
+        if (clipOwner && (clipOwner == panel.handle() || clipOwner == controller)) return;
+
+        if (IsClipboardFormatAvailable(CF_HDROP)) {
+            if (!OpenClipboard(controller)) return;
+            HANDLE data = GetClipboardData(CF_HDROP);
+            std::vector<std::filesystem::path> paths;
+            if (data) {
+                HDROP drop = static_cast<HDROP>(GlobalLock(data));
+                if (drop) {
+                    const UINT count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
+                    for (UINT i = 0; i < count; ++i) {
+                        const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                        if (len > 0) {
+                            std::wstring p(static_cast<size_t>(len) + 1, L'\0');
+                            if (DragQueryFileW(drop, i, p.data(), len + 1) == len) {
+                                p.resize(len);
+                                paths.emplace_back(std::move(p));
+                            }
+                        }
+                    }
+                    GlobalUnlock(data);
+                }
+            }
+            CloseClipboard();
+            if (store.addShelfPaths(paths)) panel.refresh();
+            return;
+        }
+
+        if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return;
+        if (!OpenClipboard(controller)) return;
+        HANDLE data = GetClipboardData(CF_UNICODETEXT);
+        if (data) {
+            const auto* chars = static_cast<const wchar_t*>(GlobalLock(data));
+            if (chars) {
+                const SIZE_T maxChars = GlobalSize(data) / sizeof(wchar_t);
+                std::wstring text(chars, wcsnlen_s(chars, maxChars));
+                GlobalUnlock(data);
+                if (!text.empty()) {
+                    store.addClipboardText(std::move(text));
+                    panel.refresh();
+                }
+            }
+        }
+        CloseClipboard();
+    }
+
+    bool start() {
+        WNDCLASSW wc{};
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpfnWndProc = procedure;
+        wc.lpszClassName = controllerClass;
+        if (!RegisterClassW(&wc)) return false;
+        controller = CreateWindowExW(WS_EX_TOOLWINDOW, controllerClass, L"EdgeShelf controller", WS_POPUP,
+                                     0, 0, 0, 0, nullptr, nullptr, wc.hInstance, this);
+        if (!controller || !readSettings() || !panel.create(controller, store) || !edge.create(controller, store))
+            return false;
+        clipboardListening = AddClipboardFormatListener(controller) != FALSE;
+        panel.setDefaultTextDropTab(lastTextDropTab);
+        panel.syncDockSettings(left, monitorPref);
+        panel.syncAppearance(themeMode, colorPalette, formatHotkeyString(hotkey));
+        panel.syncCaptureClipboard(captureClipboardEnabled);
+        panel.syncKeepAwake(keepAwake, awakeMode);
+        layout(resolveMonitorChoice(monitorPref));
+        taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+        if (!tray.create(controller)) return false;
+        edge.show(true);
+        return true;
+    }
+
+    void applyMonitorPref(std::wstring nextPref) {
+        monitorPref = std::move(nextPref);
+        panel.syncDockSettings(left, monitorPref);
+        layout(resolveMonitorChoice(monitorPref));
+        saveSettings();
+    }
+
+    void command(UINT id) {
+        if (id >= MonitorBase) {
+            const auto mons = enumerateMonitors();
+            const size_t idx = static_cast<size_t>(id - MonitorBase);
+            if (idx < mons.size()) applyMonitorPref(mons[idx].deviceName);
+            return;
+        }
+        switch (id) {
+        case Toggle: toggle(true); break;
+        case DockLeft:
+        case DockRight:
+            left = id == DockLeft;
+            panel.syncDockSettings(left, monitorPref);
+            layout(currentMonitor());
+            if (!saveSettings()) MessageBoxW(controller, L"Could not save the dock setting.", L"EdgeShelf", MB_ICONWARNING);
+            break;
+        case MonitorPrimary:
+            applyMonitorPref(L"Primary");
+            break;
+        case MonitorFollow:
+            applyMonitorPref(L"FollowPointer");
+            break;
+        case CaptureClipboardToggle:
+            captureClipboardEnabled = !captureClipboardEnabled;
+            panel.syncCaptureClipboard(captureClipboardEnabled);
+            saveSettings();
+            break;
+        case KeepAwakeToggle:
+            keepAwake = !keepAwake;
+            applyKeepAwake();
+            break;
+        case OpenConfig:
+            if (!saveSettings() || reinterpret_cast<INT_PTR>(ShellExecuteW(controller, L"open", config.c_str(),
+                nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+                MessageBoxW(controller, L"Could not open config.ini.", L"EdgeShelf", MB_ICONWARNING);
+            break;
+        case Quit: PostQuitMessage(0); break;
+        }
+    }
+
+    static LRESULT CALLBACK procedure(HWND w, UINT m, WPARAM p, LPARAM l) {
+        if (m == WM_NCCREATE) SetWindowLongPtrW(w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(
+            reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams));
+        auto* app = reinterpret_cast<Application*>(GetWindowLongPtrW(w, GWLP_USERDATA));
+        if (!app) return DefWindowProcW(w, m, p, l);
+        if (app->taskbarCreated && m == app->taskbarCreated) { app->tray.restore(); return 0; }
+        switch (m) {
+        case WM_CLOSE: PostQuitMessage(0); return 0;
+        case TogglePanel: app->toggle(false); return 0;
+        case DragHoverChanged: {
+            const auto content = static_cast<DragContent>(l);
+            const Tab destination = content == DragContent::Text ? app->lastTextDropTab : Tab::Shelf;
+            app->panel.dragHoverChanged(p != 0, destination);
+            return 0;
+        }
+        case PanelQueryTab:
+            return static_cast<LRESULT>(app->panel.activeTab());
+        case DropStored: {
+            const auto content = static_cast<DragContent>(l);
+            if (p == 0 && content == DragContent::Text) {
+                const Tab active = app->panel.activeTab();
+                if (active == Tab::Clipboard || active == Tab::Notes) {
+                    if (app->lastTextDropTab != active) {
+                        app->lastTextDropTab = active;
+                        app->panel.setDefaultTextDropTab(active);
+                        app->saveSettings();
+                    }
+                }
+            }
+            app->panel.showDroppedItem(content, p != 0);
+            return 0;
+        }
+        case PanelDockChanged:
+            app->left = p != 0;
+            app->panel.syncDockSettings(app->left, app->monitorPref);
+            app->layout(app->currentMonitor());
+            app->saveSettings();
+            return 0;
+        case PanelMonitorChanged:
+            if (p == 0) app->applyMonitorPref(L"Primary");
+            else if (p == 1) app->applyMonitorPref(L"FollowPointer");
+            else if (p == 2 && l) app->applyMonitorPref(reinterpret_cast<const wchar_t*>(l));
+            return 0;
+        case PanelThemeChanged:
+            app->themeMode = static_cast<ThemeMode>(p);
+            app->panel.syncAppearance(app->themeMode, app->colorPalette, formatHotkeyString(app->hotkey));
+            app->saveSettings();
+            return 0;
+        case PanelPaletteChanged:
+            app->colorPalette = static_cast<ColorPalette>(p);
+            app->panel.syncAppearance(app->themeMode, app->colorPalette, formatHotkeyString(app->hotkey));
+            app->saveSettings();
+            return 0;
+        case PanelHotkeyChanged: {
+            const HotkeySpec requested{static_cast<UINT>(p), static_cast<UINT>(l)};
+            const bool ok = app->registerConfiguredHotkey(requested);
+            app->panel.syncAppearance(app->themeMode, app->colorPalette, formatHotkeyString(app->hotkey));
+            if (ok) app->saveSettings();
+            return ok ? 1 : 0;
+        }
+        case PanelCaptureClipboardChanged:
+            app->captureClipboardEnabled = p != 0;
+            app->panel.syncCaptureClipboard(app->captureClipboardEnabled);
+            app->saveSettings();
+            return 0;
+        case PanelKeepAwakeChanged:
+            app->keepAwake = p != 0;
+            app->applyKeepAwake();
+            return 0;
+        case PanelAwakeModeChanged:
+            app->awakeMode = static_cast<AwakeMode>(p);
+            app->applyKeepAwake();
+            app->saveSettings();
+            return 0;
+        case WM_TIMER:
+            if (p == awakeTimerId) app->pulseAntiIdle();
+            return 0;
+        case WM_CLIPBOARDUPDATE: app->captureClipboard(); return 0;
+        case WM_HOTKEY: if (p == shortcutId) app->toggle(true); return 0;
+        case TrayEvent:
+            if (l == WM_RBUTTONUP) {
+                const auto mons = enumerateMonitors();
+                app->command(app->tray.menu(app->panel.isOpen(), app->left, app->shortcutRegistered,
+                                            app->captureClipboardEnabled, app->keepAwake, app->monitorPref, mons));
+            }
+            if (l == WM_LBUTTONUP) app->toggle(true);
+            return 0;
+        case WM_DWM_COLOR_CHANGED:
+            if (app->colorPalette == ColorPalette::System) {
+                app->panel.syncAppearance(app->themeMode, app->colorPalette, formatHotkeyString(app->hotkey));
+            }
+            return 0;
+        case WM_DISPLAYCHANGE:
+        case WM_SETTINGCHANGE:
+            if (app->area.bottom != app->area.top) app->layout(resolveMonitorChoice(app->monitorPref));
+            if (app->themeMode == ThemeMode::System || app->colorPalette == ColorPalette::System) {
+                app->panel.syncAppearance(app->themeMode, app->colorPalette, formatHotkeyString(app->hotkey));
+            }
+            return 0;
+        }
+        return DefWindowProcW(w, m, p, l);
+    }
+
+    ~Application() {
+        if (keepAwake) {
+            if (controller) KillTimer(controller, awakeTimerId);
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+        if (clipboardListening) RemoveClipboardFormatListener(controller);
+        if (shortcutRegistered) UnregisterHotKey(controller, shortcutId);
+        tray.remove();
+        edge.destroy();
+        panel.destroy();
+        if (controller) DestroyWindow(controller);
+    }
+};
+}
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    HANDLE guard = CreateMutexW(nullptr, FALSE, L"Local\\EdgeShelf.SingleInstance");
+    if (!guard) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(guard); return 0; }
+    if (FAILED(OleInitialize(nullptr))) { CloseHandle(guard); return 1; }
+    int result = 1;
+    {
+        Application app;
+        if (app.start()) {
+            MSG msg{};
+            BOOL status{};
+            while ((status = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            result = status < 0 ? 1 : static_cast<int>(msg.wParam);
+        } else MessageBoxW(nullptr, L"Could not initialize the EdgeShelf desktop shell.", L"EdgeShelf", MB_ICONERROR);
+    }
+    OleUninitialize();
+    CloseHandle(guard);
+    return result;
+}

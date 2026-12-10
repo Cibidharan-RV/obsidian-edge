@@ -1,0 +1,1228 @@
+#include "PanelWindow.h"
+#include "../core/ZipArchive.h"
+#include "../ole/DropTarget.h"
+#include <ole2.h>
+#include <shellapi.h>
+#include <windowsx.h>
+#include <dwmapi.h>
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstdlib>
+
+namespace {
+constexpr UINT_PTR motion = 1, collapse = 2, dragSwitch = 3, statusClear = 4;
+
+COLORREF toColorRef(UINT32 rgb) {
+    return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+}
+}
+
+PanelWindow::~PanelWindow() {
+    if (renameFont) DeleteObject(renameFont);
+    if (clipViewFont) DeleteObject(clipViewFont);
+    if (editBgBrush) DeleteObject(editBgBrush);
+}
+
+bool PanelWindow::create(HWND owner, DropStore& items) {
+    ownerHwnd = owner;
+    store = &items;
+    WNDCLASSW wc{};
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = procedure;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"EdgeShelf.Panel";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
+        L"EdgeShelf", WS_POPUP, 0, 0, 1, 1, owner, nullptr, wc.hInstance, this);
+    if (!hwnd) return false;
+    const BOOL dark = view.colors.dark ? TRUE : FALSE;
+    const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
+    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
+    refreshThemeBrush();
+    return SUCCEEDED(RegisterPanelDropTarget(hwnd, owner, items));
+}
+
+void PanelWindow::refreshThemeBrush() {
+    if (editBgBrush) DeleteObject(editBgBrush);
+    editBgBrush = CreateSolidBrush(toColorRef(view.colors.surfaceAlt));
+}
+
+void PanelWindow::updateActivationMode() {
+    if (!hwnd) return;
+    const bool allowFocus = (renameEdit != nullptr) || (clipViewEdit != nullptr) || view.recordingHotkey;
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    const LONG_PTR next = allowFocus ? (ex & ~WS_EX_NOACTIVATE) : (ex | WS_EX_NOACTIVATE);
+    if (next != ex) SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+}
+
+void PanelWindow::syncDockSettings(bool dockLeft, std::wstring monitorPref) {
+    view.dockLeft = dockLeft;
+    view.monitorPref = std::move(monitorPref);
+    if (view.dockOverlayOpen) {
+        view.monitors = enumerateMonitors();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+}
+
+void PanelWindow::syncAppearance(ThemeMode mode, ColorPalette palette, std::wstring hotkeyLabel) {
+    view.themeMode = mode;
+    view.palette = palette;
+    view.colors = resolveThemeColors(mode, palette);
+    view.hotkeyLabel = std::move(hotkeyLabel);
+    refreshThemeBrush();
+    if (hwnd) {
+        const BOOL dark = view.colors.dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        if (clipViewEdit) InvalidateRect(clipViewEdit, nullptr, TRUE);
+        if (renameEdit) InvalidateRect(renameEdit, nullptr, TRUE);
+        if (opened || position > 0) InvalidateRect(hwnd, nullptr, FALSE);
+    }
+}
+
+void PanelWindow::syncCaptureClipboard(bool enabled) {
+    view.captureClipboard = enabled;
+    if (opened || position > 0) InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void PanelWindow::syncKeepAwake(bool active, AwakeMode mode) {
+    view.keepAwake = active;
+    view.awakeMode = mode;
+    if (opened || position > 0) InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void PanelWindow::dragHoverChanged(bool active, Tab destination) {
+    view.dragHovering = active;
+    KillTimer(hwnd, collapse);
+    if (active) {
+        finishRename(true);
+        finishClipboardView();
+        finishHotkeyRecording(true);
+        if (view.tab != destination) {
+            scroll = 0;
+            view.picker.active = false;
+        }
+        view.dockOverlayOpen = false;
+        view.tab = destination;
+        setOpen(true);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    } else {
+        view.dragTabCandidate = -1;
+        view.dragOverZip = false;
+        KillTimer(hwnd, dragSwitch);
+        if (opened && !view.pinned) SetTimer(hwnd, collapse, 400, nullptr);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+}
+
+void PanelWindow::showDroppedItem(DragContent content, bool fromZipDrop) {
+    if (fromZipDrop) {
+        view.tab = Tab::Shelf;
+        scroll = 0.f;
+        if (!store->shelf.empty()) setStatus(L"Zipped to " + store->shelf.front().effectiveName());
+    } else if (view.tab == Tab::Notes) {
+        scroll = FLT_MAX;
+    } else if (view.tab == Tab::Clipboard && content == DragContent::Text) {
+        scroll = 0.f;
+    } else if (content == DragContent::Text) {
+        view.tab = defaultTextTab;
+        scroll = (defaultTextTab == Tab::Clipboard) ? 0.f : FLT_MAX;
+    } else {
+        view.tab = Tab::Shelf;
+        scroll = 0.f;
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void PanelWindow::refresh() {
+    if (opened || position > 0) InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void PanelWindow::switchTab(Tab next) {
+    finishRename(true);
+    finishClipboardView();
+    finishHotkeyRecording(true);
+    view.dockOverlayOpen = false;
+    if (view.tab != next) {
+        view.tab = next;
+        scroll = 0.f;
+        view.contentHover = {};
+        if (next != Tab::Pairs) view.picker.active = false;
+        else if (view.picker.active) view.picker.liveWindows = enumerateOpenWindows();
+    }
+}
+
+void PanelWindow::setStatus(const std::wstring& msg) {
+    view.statusText = msg;
+    SetTimer(hwnd, statusClear, 2400, nullptr);
+    InvalidateRect(hwnd, nullptr, FALSE);
+    layoutClipboardViewer();
+}
+
+void PanelWindow::copyToClipboard(const std::wstring& text) {
+    if (text.empty()) return;
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!mem) return;
+    void* dest = GlobalLock(mem);
+    if (!dest) {
+        GlobalFree(mem);
+        return;
+    }
+    memcpy(dest, text.c_str(), bytes);
+    GlobalUnlock(mem);
+    if (!OpenClipboard(hwnd)) {
+        GlobalFree(mem);
+        return;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+        CloseClipboard();
+        GlobalFree(mem);
+        return;
+    }
+    CloseClipboard();
+}
+
+void PanelWindow::beginRename(int index) {
+    if (!store || index < 0 || static_cast<size_t>(index) >= store->shelf.size()) return;
+    finishRename(false);
+    view.renamingShelfIndex = index;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    UpdateWindow(hwnd);
+
+    const D2D1_RECT_F dip = renderer.renameRect();
+    if (dip.right <= dip.left || dip.bottom <= dip.top) {
+        view.renamingShelfIndex = -1;
+        return;
+    }
+
+    const int x = MulDiv(static_cast<int>(std::lround(dip.left)), static_cast<int>(dpi), 96);
+    const int y = MulDiv(static_cast<int>(std::lround(dip.top)), static_cast<int>(dpi), 96);
+    const int w = std::max(40, MulDiv(static_cast<int>(std::lround(dip.right - dip.left)), static_cast<int>(dpi), 96));
+    const int h = std::max(18, MulDiv(static_cast<int>(std::lround(dip.bottom - dip.top)), static_cast<int>(dpi), 96));
+
+    const std::wstring current = store->shelf[static_cast<size_t>(index)].effectiveName();
+    renameEdit = CreateWindowExW(0, L"EDIT", current.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+        x, y, w, h, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!renameEdit) {
+        view.renamingShelfIndex = -1;
+        return;
+    }
+
+    updateActivationMode();
+    SetWindowLongPtrW(renameEdit, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    prevEditProc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(renameEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(renameEditProcedure)));
+
+    if (renameFont) DeleteObject(renameFont);
+    renameFont = CreateFontW(-MulDiv(13, static_cast<int>(dpi), 96), 0, 0, 0, FW_SEMIBOLD,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    if (renameFont) SendMessageW(renameEdit, WM_SETFONT, reinterpret_cast<WPARAM>(renameFont), TRUE);
+
+    SetForegroundWindow(hwnd);
+    SetFocus(renameEdit);
+
+    const auto stemLen = std::filesystem::path(current).stem().wstring().size();
+    SendMessageW(renameEdit, EM_SETSEL, 0, stemLen > 0 ? static_cast<LPARAM>(stemLen) : -1);
+}
+
+void PanelWindow::finishRename(bool commit) {
+    if (!renameEdit) {
+        view.renamingShelfIndex = -1;
+        return;
+    }
+    HWND edit = renameEdit;
+    renameEdit = nullptr;
+    const int idx = view.renamingShelfIndex;
+    view.renamingShelfIndex = -1;
+
+    if (commit && store && idx >= 0 && static_cast<size_t>(idx) < store->shelf.size()) {
+        const int len = GetWindowTextLengthW(edit);
+        if (len > 0) {
+            std::wstring text(static_cast<size_t>(len) + 1, L'\0');
+            GetWindowTextW(edit, text.data(), len + 1);
+            text.resize(static_cast<size_t>(len));
+            if (store->renameShelfItem(static_cast<size_t>(idx), std::move(text))) {
+                setStatus(L"Renamed destination: " + store->shelf[static_cast<size_t>(idx)].effectiveName());
+            } else {
+                setStatus(L"Invalid filename");
+            }
+        }
+    }
+
+    if (prevEditProc) {
+        SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prevEditProc));
+        prevEditProc = nullptr;
+    }
+    DestroyWindow(edit);
+    updateActivationMode();
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+LRESULT CALLBACK PanelWindow::renameEditProcedure(HWND edit, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* self = reinterpret_cast<PanelWindow*>(GetWindowLongPtrW(edit, GWLP_USERDATA));
+    if (!self || !self->prevEditProc) return DefWindowProcW(edit, msg, wp, lp);
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_RETURN) {
+            self->finishRename(true);
+            return 0;
+        }
+        if (wp == VK_ESCAPE) {
+            self->finishRename(false);
+            return 0;
+        }
+    }
+    if (msg == WM_GETDLGCODE) return DLGC_WANTALLKEYS;
+    if (msg == WM_KILLFOCUS) {
+        self->finishRename(true);
+        return 0;
+    }
+    return CallWindowProcW(self->prevEditProc, edit, msg, wp, lp);
+}
+
+void PanelWindow::beginClipboardView(int index) {
+    if (!store || index < 0 || static_cast<size_t>(index) >= store->clipboard.size()) return;
+    finishClipboardView();
+    view.viewingClipboardIndex = index;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    UpdateWindow(hwnd);
+
+    const D2D1_RECT_F dip = renderer.clipViewRect();
+    if (dip.right <= dip.left || dip.bottom <= dip.top) {
+        view.viewingClipboardIndex = -1;
+        return;
+    }
+
+    const int x = MulDiv(static_cast<int>(std::lround(dip.left)), static_cast<int>(dpi), 96);
+    const int y = MulDiv(static_cast<int>(std::lround(dip.top)), static_cast<int>(dpi), 96);
+    const int w = std::max(40, MulDiv(static_cast<int>(std::lround(dip.right - dip.left)), static_cast<int>(dpi), 96));
+    const int h = std::max(40, MulDiv(static_cast<int>(std::lround(dip.bottom - dip.top)), static_cast<int>(dpi), 96));
+
+    // Normalize line endings to \r\n for Win32 multiline EDIT
+    const std::wstring& src = store->clipboard[static_cast<size_t>(index)].text;
+    std::wstring normalized;
+    normalized.reserve(src.size());
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (src[i] == L'\n' && (i == 0 || src[i - 1] != L'\r')) normalized += L"\r\n";
+        else normalized.push_back(src[i]);
+    }
+
+    clipViewEdit = CreateWindowExW(0, L"EDIT", normalized.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+        x, y, w, h, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!clipViewEdit) {
+        view.viewingClipboardIndex = -1;
+        return;
+    }
+    updateActivationMode();
+
+    if (clipViewFont) DeleteObject(clipViewFont);
+    clipViewFont = CreateFontW(-MulDiv(13, static_cast<int>(dpi), 96), 0, 0, 0, FW_NORMAL,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    if (clipViewFont) SendMessageW(clipViewEdit, WM_SETFONT, reinterpret_cast<WPARAM>(clipViewFont), TRUE);
+
+    SetForegroundWindow(hwnd);
+    SetFocus(clipViewEdit);
+    SendMessageW(clipViewEdit, EM_SETSEL, 0, 0);
+}
+
+void PanelWindow::layoutClipboardViewer() {
+    if (!clipViewEdit) return;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    UpdateWindow(hwnd);
+    const D2D1_RECT_F dip = renderer.clipViewRect();
+    if (dip.right > dip.left && dip.bottom > dip.top) {
+        const int x = MulDiv(static_cast<int>(std::lround(dip.left)), static_cast<int>(dpi), 96);
+        const int y = MulDiv(static_cast<int>(std::lround(dip.top)), static_cast<int>(dpi), 96);
+        const int w = std::max(40, MulDiv(static_cast<int>(std::lround(dip.right - dip.left)), static_cast<int>(dpi), 96));
+        const int h = std::max(40, MulDiv(static_cast<int>(std::lround(dip.bottom - dip.top)), static_cast<int>(dpi), 96));
+        SetWindowPos(clipViewEdit, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+void PanelWindow::finishClipboardView() {
+    if (clipViewEdit) {
+        DestroyWindow(clipViewEdit);
+        clipViewEdit = nullptr;
+    }
+    view.viewingClipboardIndex = -1;
+    updateActivationMode();
+}
+
+std::wstring PanelWindow::selectedViewerText() const {
+    if (!clipViewEdit) return {};
+    DWORD startSel = 0, endSel = 0;
+    SendMessageW(clipViewEdit, EM_GETSEL, reinterpret_cast<WPARAM>(&startSel), reinterpret_cast<LPARAM>(&endSel));
+    if (endSel <= startSel) return {};
+    const int len = GetWindowTextLengthW(clipViewEdit);
+    if (len <= 0 || endSel > static_cast<DWORD>(len)) return {};
+    std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
+    GetWindowTextW(clipViewEdit, buf.data(), len + 1);
+    return buf.substr(startSel, endSel - startSel);
+}
+
+void PanelWindow::beginHotkeyRecording() {
+    view.recordingHotkey = true;
+    updateActivationMode();
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void PanelWindow::finishHotkeyRecording(bool cancelled) {
+    if (!view.recordingHotkey) return;
+    view.recordingHotkey = false;
+    updateActivationMode();
+    if (cancelled) setStatus(L"Shortcut unchanged");
+    else InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void PanelWindow::updateDragHoverCoords(const POINTL* screenPt) {
+    if (!screenPt) return;
+    POINT client{screenPt->x, screenPt->y};
+    ScreenToClient(hwnd, &client);
+    RECT r{};
+    GetClientRect(hwnd, &r);
+    const float s = 96.f / static_cast<float>(dpi);
+    const float x = static_cast<float>(client.x) * s;
+    const float y = static_cast<float>(client.y) * s;
+    const int header = Renderer::hit(x, y, static_cast<float>(r.right) * s);
+    const int prevHover = view.headerHover;
+    const bool prevZipHover = view.dragOverZip;
+    view.headerHover = (header >= 0 && header < 4) ? header : -1;
+    view.dragOverZip = (!draggingOutClipboard && !view.dockOverlayOpen &&
+                        view.tab == Tab::Shelf && renderer.isOverZip(x, y));
+
+    if (header >= 0 && header < 4) {
+        if (static_cast<int>(view.tab) != header || view.dockOverlayOpen) {
+            if (view.dragTabCandidate != header) {
+                view.dragTabCandidate = header;
+                SetTimer(hwnd, dragSwitch, 150, nullptr);
+            }
+        } else {
+            view.dragTabCandidate = -1;
+            KillTimer(hwnd, dragSwitch);
+        }
+    } else {
+        if (view.dragTabCandidate != -1) {
+            view.dragTabCandidate = -1;
+            KillTimer(hwnd, dragSwitch);
+        }
+    }
+    if (prevHover != view.headerHover || prevZipHover != view.dragOverZip) InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void PanelWindow::layout(RECT area, UINT scale, bool dockLeft) {
+    work = area;
+    dpi = scale;
+    left = dockLeft;
+    view.dockLeft = dockLeft;
+    if (opened || position > 0) place();
+}
+
+void PanelWindow::place() {
+    const int inset = MulDiv(10, dpi, 96);
+    const int w = std::clamp<int>(MulDiv(320, dpi, 96), 1, std::max<int>(1, work.right - work.left - 2 * inset));
+    const int h = MulDiv(work.bottom - work.top, 68, 100);
+    const int delta = static_cast<int>(std::lround(position * (w + inset)));
+    const int x = left ? work.left - w + delta : work.right - delta;
+    if (position < 1) {
+        HRGN clip = CreateRectRgn(std::clamp<int>(work.left - x, 0, w), 0, std::clamp<int>(work.right - x, 0, w), h);
+        if (clip && !SetWindowRgn(hwnd, clip, FALSE)) DeleteObject(clip);
+    } else {
+        SetWindowRgn(hwnd, nullptr, FALSE);
+    }
+    SetWindowPos(hwnd, HWND_TOPMOST, x, work.top + (work.bottom - work.top - h) / 2, w, h, SWP_NOACTIVATE);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void PanelWindow::setOpen(bool value) {
+    if (value == opened) return;
+    if (!value) {
+        finishRename(true);
+        finishClipboardView();
+        finishHotkeyRecording(false);
+    }
+    if (value && !renderer.initialize()) {
+        renderer = Renderer{};
+        MessageBoxW(hwnd, L"Could not initialize the panel renderer.", L"EdgeShelf", MB_ICONERROR);
+        return;
+    }
+    KillTimer(hwnd, collapse);
+    opened = value;
+    start = position;
+    started = GetTickCount64();
+    if (value) {
+        place();
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    if (!SetTimer(hwnd, motion, USER_TIMER_MINIMUM, nullptr)) {
+        started -= 180;
+        frame();
+    }
+}
+
+void PanelWindow::frame() {
+    const double t = std::min(1.0, static_cast<double>(GetTickCount64() - started) / 180.);
+    const double remaining = 1. - t;
+    position = start + ((opened ? 1. : 0.) - start) * (1. - remaining * remaining * remaining);
+    place();
+    if (t == 1.) {
+        KillTimer(hwnd, motion);
+        if (!opened) {
+            ShowWindow(hwnd, SW_HIDE);
+            renderer = Renderer{};
+            view.headerHover = -1;
+            view.contentHover = {};
+            view.dragTabCandidate = -1;
+            view.dragOverZip = false;
+            view.dockOverlayOpen = false;
+            pressedHit = {};
+            pendingDragIndex = -1;
+            pendingDragKind = HitKind::None;
+        } else {
+            checkLeave();
+        }
+    } else {
+        UpdateWindow(hwnd);
+        DwmFlush();
+    }
+}
+
+void PanelWindow::checkLeave() {
+    KillTimer(hwnd, collapse);
+    RECT rect{};
+    POINT pt{};
+    GetWindowRect(hwnd, &rect);
+    GetCursorPos(&pt);
+    if (opened && !view.pinned && !view.dragHovering && !draggingOut &&
+        !renameEdit && !clipViewEdit && !view.recordingHotkey && !PtInRect(&rect, pt))
+        SetTimer(hwnd, collapse, 400, nullptr);
+}
+
+HitResult PanelWindow::hitAt(LPARAM lp) const {
+    RECT r{};
+    GetClientRect(hwnd, &r);
+    const float s = 96.f / static_cast<float>(dpi);
+    return renderer.hitTest(GET_X_LPARAM(lp) * s, GET_Y_LPARAM(lp) * s, static_cast<float>(r.right) * s);
+}
+
+LRESULT CALLBACK PanelWindow::procedure(HWND w, UINT m, WPARAM p, LPARAM l) {
+    auto* self = reinterpret_cast<PanelWindow*>(GetWindowLongPtrW(w, GWLP_USERDATA));
+    if (m == WM_NCCREATE) {
+        self = static_cast<PanelWindow*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);
+        self->hwnd = w;
+        SetWindowLongPtrW(w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    }
+    return self ? self->handle(m, p, l) : DefWindowProcW(w, m, p, l);
+}
+
+LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
+    switch (m) {
+    case WM_MOUSEACTIVATE:
+        return (renameEdit || clipViewEdit || view.recordingHotkey) ? MA_ACTIVATE : MA_NOACTIVATE;
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORSTATIC:
+        if (reinterpret_cast<HWND>(l) == renameEdit || reinterpret_cast<HWND>(l) == clipViewEdit) {
+            HDC hdc = reinterpret_cast<HDC>(p);
+            SetTextColor(hdc, toColorRef(view.colors.primary));
+            SetBkColor(hdc, toColorRef(view.colors.surfaceAlt));
+            return reinterpret_cast<LRESULT>(editBgBrush ? editBgBrush : GetStockObject(BLACK_BRUSH));
+        }
+        break;
+    case WM_ACTIVATE:
+        if (LOWORD(p) == WA_INACTIVE && view.recordingHotkey) {
+            finishHotkeyRecording(true);
+        }
+        break;
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+        if (view.recordingHotkey) {
+            const UINT vk = static_cast<UINT>(p);
+            if (vk == VK_ESCAPE) {
+                finishHotkeyRecording(true);
+                return 0;
+            }
+            if (vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+                vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+                vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+                vk == VK_LWIN || vk == VK_RWIN) {
+                return 0;
+            }
+            UINT mods = 0;
+            if (GetKeyState(VK_CONTROL) & 0x8000) mods |= MOD_CONTROL;
+            if (GetKeyState(VK_MENU) & 0x8000) mods |= MOD_ALT;
+            if (GetKeyState(VK_SHIFT) & 0x8000) mods |= MOD_SHIFT;
+            if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mods |= MOD_WIN;
+            if (mods == 0 && !(vk >= VK_F1 && vk <= VK_F12)) {
+                setStatus(L"Include Ctrl, Alt, Shift, or Win (or F1-F12)");
+                return 0;
+            }
+            view.recordingHotkey = false;
+            updateActivationMode();
+            if (ownerHwnd) {
+                const LRESULT ok = SendMessageW(ownerHwnd, PanelHotkeyChanged, mods, static_cast<LPARAM>(vk));
+                setStatus(ok ? (L"Shortcut set: " + view.hotkeyLabel) : L"Shortcut unavailable (already in use)");
+            }
+            return 0;
+        }
+        break;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        BeginPaint(hwnd, &ps);
+        if (opened || position > 0) renderer.paint(hwnd, dpi, view, *store, scroll, maximumScroll);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case PanelQueryTab:
+        return static_cast<LRESULT>(view.tab);
+    case PanelQueryDraggingOut:
+        return (draggingOut ? 1 : 0) | (draggingOutShelf ? 2 : 0) | (draggingOutClipboard ? 4 : 0);
+    case PanelZipDraggedItems: {
+        if (!store || activeDragItems.empty()) return 0;
+        std::vector<ZipSourceItem> zipItems;
+        zipItems.reserve(activeDragItems.size());
+        for (const auto& item : activeDragItems) {
+            zipItems.push_back({item.path, item.destinationName});
+        }
+        const auto zipPath = makeUniqueTempZipPath(zipItems);
+        if (zipPath.empty() || !createZipArchive(zipItems, zipPath)) {
+            setStatus(L"Could not create zip archive");
+            return 0;
+        }
+        auto pos = std::find_if(store->shelf.begin(), store->shelf.end(), [](const ShelfEntry& e) { return !e.pinned; });
+        store->shelf.insert(pos, ShelfEntry{zipPath, true, zipPath.filename().wstring(), false});
+        scroll = 0.f;
+        view.dragOverZip = false;
+        setStatus(L"Zipped to " + zipPath.filename().wstring());
+        return 1;
+    }
+    case PanelMoveDraggedClipboardToNotes: {
+        if (!store) return 0;
+        bool moved = false;
+        if (activeDragClipboardMulti) {
+            moved = store->moveSelectedClipboardToNotes() > 0;
+        } else if (activeDragClipboardIndex >= 0 &&
+                   static_cast<size_t>(activeDragClipboardIndex) < store->clipboard.size()) {
+            moved = store->moveClipboardEntryToNotes(static_cast<size_t>(activeDragClipboardIndex));
+        }
+        if (moved) {
+            view.tab = Tab::Notes;
+            scroll = FLT_MAX;
+            setStatus(L"Moved to Notes");
+            return 1;
+        }
+        return 0;
+    }
+    case PanelQueryDropOnZip: {
+        const auto* screenPt = reinterpret_cast<const POINTL*>(l);
+        if (!screenPt || view.dockOverlayOpen || view.tab != Tab::Shelf) return 0;
+        POINT client{screenPt->x, screenPt->y};
+        ScreenToClient(hwnd, &client);
+        const float s = 96.f / static_cast<float>(dpi);
+        return renderer.isOverZip(static_cast<float>(client.x) * s, static_cast<float>(client.y) * s) ? 1 : 0;
+    }
+    case PanelDragHover: {
+        const int action = LOWORD(p);
+        const auto content = static_cast<DragContent>(HIWORD(p));
+        if (action == 0) {
+            view.dragHovering = false;
+            view.dragTabCandidate = -1;
+            view.headerHover = -1;
+            view.dragOverZip = false;
+            KillTimer(hwnd, dragSwitch);
+            if (opened && !view.pinned && !draggingOut) SetTimer(hwnd, collapse, 400, nullptr);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else {
+            KillTimer(hwnd, collapse);
+            view.dragHovering = true;
+            if (action == 1 && !opened) {
+                const Tab destination = content == DragContent::Text ? defaultTextTab : Tab::Shelf;
+                if (view.tab != destination) {
+                    scroll = 0.f;
+                    view.picker.active = false;
+                }
+                view.dockOverlayOpen = false;
+                view.tab = destination;
+                setOpen(true);
+            }
+            updateDragHoverCoords(reinterpret_cast<const POINTL*>(l));
+        }
+        return 0;
+    }
+    case WM_TIMER:
+        if (p == motion) frame();
+        if (p == collapse) {
+            KillTimer(hwnd, collapse);
+            POINT pt{};
+            RECT r{};
+            GetCursorPos(&pt);
+            GetWindowRect(hwnd, &r);
+            if (!view.pinned && !view.dragHovering && !draggingOut &&
+                !renameEdit && !clipViewEdit && !view.recordingHotkey && !PtInRect(&r, pt)) {
+                setOpen(false);
+            } else if (opened && PtInRect(&r, pt) && !tracking) {
+                TRACKMOUSEEVENT e{sizeof(e), TME_LEAVE, hwnd, 0};
+                tracking = TrackMouseEvent(&e) != FALSE;
+            }
+        }
+        if (p == dragSwitch) {
+            KillTimer(hwnd, dragSwitch);
+            if (view.dragHovering && view.dragTabCandidate >= 0 && view.dragTabCandidate < 4) {
+                switchTab(static_cast<Tab>(view.dragTabCandidate));
+                view.dragTabCandidate = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+        if (p == statusClear) {
+            KillTimer(hwnd, statusClear);
+            view.statusText.clear();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            layoutClipboardViewer();
+        }
+        return 0;
+    case WM_MOUSEWHEEL:
+        finishRename(true);
+        scroll = std::clamp(scroll - 48.f * GET_WHEEL_DELTA_WPARAM(p) / WHEEL_DELTA, 0.f, maximumScroll);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_MOUSEMOVE: {
+        KillTimer(hwnd, collapse);
+        if (!tracking) {
+            TRACKMOUSEEVENT e{sizeof(e), TME_LEAVE, hwnd, 0};
+            tracking = TrackMouseEvent(&e) != FALSE;
+        }
+        if (pendingDragIndex >= 0 && (p & MK_LBUTTON)) {
+            const int dx = std::abs(GET_X_LPARAM(l) - dragStartClient.x);
+            const int dy = std::abs(GET_Y_LPARAM(l) - dragStartClient.y);
+            if (dx >= GetSystemMetrics(SM_CXDRAG) || dy >= GetSystemMetrics(SM_CYDRAG)) {
+                const int idx = pendingDragIndex;
+                const HitKind kind = pendingDragKind;
+                pendingDragIndex = -1;
+                pendingDragKind = HitKind::None;
+                pressedHit = {};
+                if (GetCapture() == hwnd) ReleaseCapture();
+                if (kind == HitKind::ShelfCard && idx >= 0 && static_cast<size_t>(idx) < store->shelf.size()) {
+                    activeDragItems.clear();
+                    const auto& clicked = store->shelf[static_cast<size_t>(idx)];
+                    if (clicked.selected && store->selectedShelfCount() > 1) {
+                        for (const auto& entry : store->shelf) {
+                            if (entry.selected) activeDragItems.push_back({entry.path, entry.effectiveName()});
+                        }
+                    } else {
+                        activeDragItems.push_back({clicked.path, clicked.effectiveName()});
+                    }
+                    draggingOut = true;
+                    draggingOutShelf = true;
+                    draggingOutClipboard = false;
+                    StartShelfDragOut(activeDragItems);
+                    draggingOutShelf = false;
+                    draggingOut = false;
+                    activeDragItems.clear();
+                    view.dragOverZip = false;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    checkLeave();
+                } else if (kind == HitKind::ClipboardItem && idx >= 0 &&
+                           static_cast<size_t>(idx) < store->clipboard.size()) {
+                    const auto& clicked = store->clipboard[static_cast<size_t>(idx)];
+                    activeDragClipboardMulti = clicked.selected && store->selectedClipboardCount() > 1;
+                    activeDragClipboardIndex = idx;
+                    const std::wstring text = activeDragClipboardMulti
+                        ? store->joinedSelectedClipboard()
+                        : clicked.text;
+                    draggingOut = true;
+                    draggingOutShelf = false;
+                    draggingOutClipboard = true;
+                    StartTextDragOut(text);
+                    draggingOutClipboard = false;
+                    draggingOut = false;
+                    activeDragClipboardIndex = -1;
+                    activeDragClipboardMulti = false;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    checkLeave();
+                }
+                return 0;
+            }
+        }
+        const HitResult hit = hitAt(l);
+        const int newHeader = hit.kind == HitKind::Tab ? hit.index
+                            : (hit.kind == HitKind::Pin ? 4
+                            : (hit.kind == HitKind::Close ? 5
+                            : (hit.kind == HitKind::DockSettings ? 6
+                            : (hit.kind == HitKind::KeepAwake ? 7 : -1))));
+        const HitResult newContent = (newHeader == -1) ? hit : HitResult{};
+        if (view.headerHover != newHeader || !(view.contentHover == newContent)) {
+            view.headerHover = newHeader;
+            view.contentHover = newContent;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        tracking = false;
+        view.headerHover = -1;
+        view.contentHover = {};
+        if (pendingDragIndex < 0) pressedHit = {};
+        InvalidateRect(hwnd, nullptr, FALSE);
+        checkLeave();
+        return 0;
+    case WM_LBUTTONDOWN: {
+        const HitResult hit = hitAt(l);
+        if (renameEdit) finishRename(true);
+        if (view.recordingHotkey && hit.kind != HitKind::SettingsHotkeyRecord) finishHotkeyRecording(true);
+        pressedHit = hit;
+        if ((hit.kind == HitKind::ShelfCard || hit.kind == HitKind::ClipboardItem) && hit.index >= 0) {
+            pendingDragIndex = hit.index;
+            pendingDragKind = hit.kind;
+            dragStartClient = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            SetCapture(hwnd);
+        } else {
+            pendingDragIndex = -1;
+            pendingDragKind = HitKind::None;
+        }
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        const HitResult hit = hitAt(l);
+        if (hit.kind == HitKind::ShelfCard && hit.index >= 0 &&
+            static_cast<size_t>(hit.index) < store->shelf.size()) {
+            const auto& path = store->shelf[static_cast<size_t>(hit.index)].path;
+            ShellExecuteW(hwnd, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (GetCapture() == hwnd) ReleaseCapture();
+        pendingDragIndex = -1;
+        pendingDragKind = HitKind::None;
+        const HitResult hit = hitAt(l);
+        if (hit == pressedHit) {
+            switch (hit.kind) {
+            case HitKind::Tab:
+                if (hit.index >= 0 && hit.index < 4) switchTab(static_cast<Tab>(hit.index));
+                break;
+            case HitKind::Pin:
+                view.pinned = !view.pinned;
+                setStatus(view.pinned ? L"Panel locked open" : L"Panel auto-hides on leave");
+                checkLeave();
+                break;
+            case HitKind::Close:
+                setOpen(false);
+                break;
+            case HitKind::KeepAwake:
+                view.keepAwake = !view.keepAwake;
+                if (ownerHwnd) SendMessageW(ownerHwnd, PanelKeepAwakeChanged, view.keepAwake ? 1 : 0, 0);
+                setStatus(view.keepAwake
+                    ? (view.awakeMode == AwakeMode::AntiIdle ? L"Screen Awake: ON (+ Anti-Idle)" : L"Screen Awake: ON")
+                    : L"Screen Awake: OFF");
+                break;
+            case HitKind::DockSettings:
+                finishRename(true);
+                finishClipboardView();
+                finishHotkeyRecording(false);
+                view.dockOverlayOpen = !view.dockOverlayOpen;
+                scroll = 0.f;
+                if (view.dockOverlayOpen) view.monitors = enumerateMonitors();
+                break;
+            case HitKind::DockClose:
+                finishHotkeyRecording(false);
+                view.dockOverlayOpen = false;
+                scroll = 0.f;
+                break;
+            case HitKind::DockLeftEdge:
+                view.dockLeft = true;
+                if (ownerHwnd) SendMessageW(ownerHwnd, PanelDockChanged, 1, 0);
+                setStatus(L"Docked to left edge");
+                break;
+            case HitKind::DockRightEdge:
+                view.dockLeft = false;
+                if (ownerHwnd) SendMessageW(ownerHwnd, PanelDockChanged, 0, 0);
+                setStatus(L"Docked to right edge");
+                break;
+            case HitKind::DockMonitorPrimary:
+                view.monitorPref = L"Primary";
+                if (ownerHwnd) SendMessageW(ownerHwnd, PanelMonitorChanged, 0, 0);
+                setStatus(L"Moved to Primary monitor");
+                break;
+            case HitKind::DockMonitorFollow:
+                view.monitorPref = L"FollowPointer";
+                if (ownerHwnd) SendMessageW(ownerHwnd, PanelMonitorChanged, 1, 0);
+                setStatus(L"Panel follows pointer monitor");
+                break;
+            case HitKind::DockMonitorSpecific:
+                if (hit.index >= 0 && static_cast<size_t>(hit.index) < view.monitors.size()) {
+                    view.monitorPref = view.monitors[static_cast<size_t>(hit.index)].deviceName;
+                    if (ownerHwnd) SendMessageW(ownerHwnd, PanelMonitorChanged, 2,
+                        reinterpret_cast<LPARAM>(view.monitorPref.c_str()));
+                    setStatus(L"Moved to " + view.monitors[static_cast<size_t>(hit.index)].label);
+                }
+                break;
+            case HitKind::SettingsThemeSystem:
+                if (ownerHwnd) SendMessageW(ownerHwnd, PanelThemeChanged, static_cast<WPARAM>(ThemeMode::System), 0);
+                setStatus(L"Theme: System");
+                break;
+            case HitKind::SettingsThemeDark:
+                if (ownerHwnd) SendMessageW(ownerHwnd, PanelThemeChanged, static_cast<WPARAM>(ThemeMode::Dark), 0);
+                setStatus(L"Theme: Dark");
+                break;
+            case HitKind::SettingsThemeLight:
+                if (ownerHwnd) SendMessageW(ownerHwnd, PanelThemeChanged, static_cast<WPARAM>(ThemeMode::Light), 0);
+                setStatus(L"Theme: Light");
+                break;
+            case HitKind::SettingsPalette:
+                if (hit.index >= 0 && hit.index <= 6 && ownerHwnd) {
+                    const auto pal = static_cast<ColorPalette>(hit.index);
+                    SendMessageW(ownerHwnd, PanelPaletteChanged, static_cast<WPARAM>(pal), 0);
+                    setStatus(std::wstring(L"Palette: ") + paletteDisplayName(pal));
+                }
+                break;
+            case HitKind::SettingsHotkeyRecord:
+                pressedHit = {};
+                beginHotkeyRecording();
+                return 0;
+            case HitKind::SettingsHotkeyPreset:
+                if (ownerHwnd) {
+                    const UINT mods = hit.index == 0 ? (MOD_WIN | MOD_SHIFT) : MOD_ALT;
+                    const UINT vk = hit.index == 0 ? 'E' : VK_SPACE;
+                    const LRESULT ok = SendMessageW(ownerHwnd, PanelHotkeyChanged, mods, static_cast<LPARAM>(vk));
+                    setStatus(ok ? (L"Shortcut set: " + view.hotkeyLabel) : L"Shortcut unavailable");
+                }
+                break;
+            case HitKind::SettingsCaptureClipboard:
+                view.captureClipboard = !view.captureClipboard;
+                if (ownerHwnd) SendMessageW(ownerHwnd, PanelCaptureClipboardChanged, view.captureClipboard ? 1 : 0, 0);
+                setStatus(view.captureClipboard ? L"System copy capture: ON" : L"System copy capture: OFF");
+                break;
+            case HitKind::SettingsAwakePower:
+                view.awakeMode = AwakeMode::Power;
+                if (ownerHwnd) SendMessageW(ownerHwnd, PanelAwakeModeChanged, static_cast<WPARAM>(AwakeMode::Power), 0);
+                setStatus(L"Awake mode: Display Power");
+                break;
+            case HitKind::SettingsAwakeAntiIdle:
+                view.awakeMode = AwakeMode::AntiIdle;
+                if (ownerHwnd) SendMessageW(ownerHwnd, PanelAwakeModeChanged, static_cast<WPARAM>(AwakeMode::AntiIdle), 0);
+                setStatus(L"Awake mode: Display Power + Anti-Idle");
+                break;
+            case HitKind::ShelfCard:
+                if (hit.index >= 0 && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                    store->toggleShelfSelection(static_cast<size_t>(hit.index));
+                }
+                break;
+            case HitKind::ShelfToggleSelect:
+                if (hit.index >= 0) store->toggleShelfSelection(static_cast<size_t>(hit.index));
+                break;
+            case HitKind::ShelfPinItem:
+                if (hit.index >= 0 && store->toggleShelfPin(static_cast<size_t>(hit.index))) {
+                    const bool isNowPinned = store->shelf[static_cast<size_t>(hit.index)].pinned;
+                    setStatus(isNowPinned ? L"Pinned item to Shelf" : L"Unpinned Shelf item");
+                }
+                break;
+            case HitKind::ShelfPinSelected:
+                if (store->pinSelectedShelf()) {
+                    setStatus(store->allSelectedShelfPinned() ? L"Pinned selected Shelf items" : L"Unpinned selected Shelf items");
+                }
+                break;
+            case HitKind::ShelfRename:
+                if (hit.index >= 0) {
+                    pressedHit = {};
+                    beginRename(hit.index);
+                    return 0;
+                }
+                break;
+            case HitKind::ShelfRemove:
+                if (hit.index >= 0) {
+                    store->removeShelfItem(static_cast<size_t>(hit.index));
+                    renderer.pruneUnusedPreviews(*store);
+                }
+                break;
+            case HitKind::ShelfInvert:
+                store->invertShelfSelection();
+                break;
+            case HitKind::ShelfClear:
+                store->clearShelf();
+                renderer.pruneUnusedPreviews(*store);
+                scroll = 0.f;
+                break;
+            case HitKind::ShelfZip: {
+                std::vector<ZipSourceItem> zipItems;
+                for (const auto& entry : store->shelf) {
+                    if (entry.selected) zipItems.push_back({entry.path, entry.effectiveName()});
+                }
+                if (zipItems.empty()) {
+                    setStatus(L"Select items or drop files onto Zip");
+                } else {
+                    const auto zipPath = makeUniqueTempZipPath(zipItems);
+                    if (!zipPath.empty() && createZipArchive(zipItems, zipPath)) {
+                        auto pos = std::find_if(store->shelf.begin(), store->shelf.end(),
+                            [](const ShelfEntry& e) { return !e.pinned; });
+                        store->shelf.insert(pos,
+                            ShelfEntry{zipPath, true, zipPath.filename().wstring(), false});
+                        scroll = 0.f;
+                        setStatus(L"Zipped to " + zipPath.filename().wstring());
+                    } else {
+                        setStatus(L"Could not create zip archive");
+                    }
+                }
+                break;
+            }
+            case HitKind::ClipboardItem:
+                if (hit.index >= 0 && static_cast<size_t>(hit.index) < store->clipboard.size()) {
+                    if (GetKeyState(VK_CONTROL) & 0x8000) {
+                        store->toggleClipboardSelection(static_cast<size_t>(hit.index));
+                    } else {
+                        pressedHit = {};
+                        beginClipboardView(hit.index);
+                        return 0;
+                    }
+                }
+                break;
+            case HitKind::ClipboardViewBack:
+                finishClipboardView();
+                break;
+            case HitKind::ClipboardViewCopy:
+                if (view.viewingClipboardIndex >= 0 &&
+                    static_cast<size_t>(view.viewingClipboardIndex) < store->clipboard.size()) {
+                    const std::wstring sel = selectedViewerText();
+                    const std::wstring& full = store->clipboard[static_cast<size_t>(view.viewingClipboardIndex)].text;
+                    copyToClipboard(sel.empty() ? full : sel);
+                    setStatus(sel.empty() ? L"Copied full text" : L"Copied selection");
+                }
+                break;
+            case HitKind::ClipboardViewToNotes:
+                if (view.viewingClipboardIndex >= 0 &&
+                    static_cast<size_t>(view.viewingClipboardIndex) < store->clipboard.size()) {
+                    const std::wstring sel = selectedViewerText();
+                    if (!sel.empty()) {
+                        if (store->appendNote(sel)) setStatus(L"Appended selection to Notes");
+                    } else {
+                        const size_t idx = static_cast<size_t>(view.viewingClipboardIndex);
+                        if (store->moveClipboardEntryToNotes(idx)) {
+                            finishClipboardView();
+                            setStatus(L"Moved entry to Notes");
+                        }
+                    }
+                }
+                break;
+            case HitKind::ClipboardViewPin:
+                if (view.viewingClipboardIndex >= 0 &&
+                    store->toggleClipboardPin(static_cast<size_t>(view.viewingClipboardIndex))) {
+                    const bool isNowPinned = store->clipboard[static_cast<size_t>(view.viewingClipboardIndex)].pinned;
+                    setStatus(isNowPinned ? L"Pinned entry to Clipboard" : L"Unpinned Clipboard entry");
+                }
+                break;
+            case HitKind::ClipboardToggleSelect:
+                if (hit.index >= 0) store->toggleClipboardSelection(static_cast<size_t>(hit.index));
+                break;
+            case HitKind::ClipboardPinItem:
+                if (hit.index >= 0 && store->toggleClipboardPin(static_cast<size_t>(hit.index))) {
+                    const bool isNowPinned = store->clipboard[static_cast<size_t>(hit.index)].pinned;
+                    setStatus(isNowPinned ? L"Pinned entry to Clipboard" : L"Unpinned Clipboard entry");
+                }
+                break;
+            case HitKind::ClipboardPinSelected:
+                if (store->pinSelectedClipboard()) {
+                    setStatus(store->allSelectedClipboardPinned() ? L"Pinned selected entries" : L"Unpinned selected entries");
+                }
+                break;
+            case HitKind::ClipboardCopySelected: {
+                const auto joined = store->joinedSelectedClipboard();
+                if (!joined.empty()) {
+                    copyToClipboard(joined);
+                    setStatus(L"Copied selected in order");
+                }
+                break;
+            }
+            case HitKind::ClipboardMoveToNotes: {
+                const size_t moved = store->moveSelectedClipboardToNotes();
+                if (moved > 0) setStatus(L"Moved " + std::to_wstring(moved) + L" to Notes");
+                break;
+            }
+            case HitKind::ClipboardInvert:
+                store->invertClipboardSelection();
+                break;
+            case HitKind::ClipboardRemove:
+                if (hit.index >= 0) store->removeClipboardEntry(static_cast<size_t>(hit.index));
+                break;
+            case HitKind::ClipboardClear:
+                store->clearClipboard();
+                scroll = 0.f;
+                break;
+            case HitKind::NotesMoveToClipboard:
+                if (store->moveNotesToClipboard()) {
+                    scroll = 0.f;
+                    setStatus(L"Moved Notes to Clipboard");
+                }
+                break;
+            case HitKind::NotesCopy:
+                copyToClipboard(store->notes);
+                setStatus(L"Notes copied to clipboard");
+                break;
+            case HitKind::NotesClear:
+                store->clearNotes();
+                scroll = 0.f;
+                setStatus(L"Notes cleared");
+                break;
+            case HitKind::PairsCaptureTop2: {
+                WindowPair pair;
+                if (captureTopWindowPair(pair)) {
+                    store->addPair(std::move(pair));
+                    view.picker.active = false;
+                    scroll = 0.f;
+                    setStatus(L"Saved top 2 windows as pair");
+                } else {
+                    setStatus(L"Open at least 2 windows first");
+                }
+                break;
+            }
+            case HitKind::PairsPickToggle:
+                view.picker.active = true;
+                view.picker.selectingRight = false;
+                view.picker.hasLeft = false;
+                view.picker.hasRight = false;
+                view.picker.left = {};
+                view.picker.right = {};
+                view.picker.liveWindows = enumerateOpenWindows();
+                scroll = 0.f;
+                break;
+            case HitKind::PairsPickCancel:
+                view.picker.active = false;
+                scroll = 0.f;
+                break;
+            case HitKind::PairsPickLeftSlot:
+                view.picker.selectingRight = false;
+                break;
+            case HitKind::PairsPickRightSlot:
+                view.picker.selectingRight = true;
+                break;
+            case HitKind::PairsPickLeftMonitor:
+                cycleTargetMonitor(view.picker.left, enumerateMonitors());
+                break;
+            case HitKind::PairsPickLeftZone:
+                cycleTargetZone(view.picker.left);
+                break;
+            case HitKind::PairsPickRightMonitor:
+                cycleTargetMonitor(view.picker.right, enumerateMonitors());
+                break;
+            case HitKind::PairsPickRightZone:
+                cycleTargetZone(view.picker.right);
+                break;
+            case HitKind::PairsLiveWindow:
+                if (hit.index >= 0 && static_cast<size_t>(hit.index) < view.picker.liveWindows.size()) {
+                    const auto& picked = view.picker.liveWindows[static_cast<size_t>(hit.index)];
+                    if (!view.picker.selectingRight) {
+                        const auto prevMon = view.picker.left.monitorDevice;
+                        const auto prevZone = view.picker.left.zone;
+                        view.picker.left = picked.target;
+                        if (!prevMon.empty() && !view.picker.hasLeft) view.picker.left.monitorDevice = prevMon;
+                        if (prevZone != WindowZone::Auto && !view.picker.hasLeft) view.picker.left.zone = prevZone;
+                        view.picker.hasLeft = true;
+                        if (!view.picker.hasRight) view.picker.selectingRight = true;
+                    } else {
+                        const auto prevMon = view.picker.right.monitorDevice;
+                        const auto prevZone = view.picker.right.zone;
+                        view.picker.right = picked.target;
+                        if (!prevMon.empty() && !view.picker.hasRight) view.picker.right.monitorDevice = prevMon;
+                        if (prevZone != WindowZone::Auto && !view.picker.hasRight) view.picker.right.zone = prevZone;
+                        view.picker.hasRight = true;
+                    }
+                }
+                break;
+            case HitKind::PairsPickSave:
+                if (view.picker.hasLeft && view.picker.hasRight) {
+                    WindowPair pair;
+                    pair.left = view.picker.left;
+                    pair.right = view.picker.right;
+                    pair.name = makePairName(pair.left, pair.right);
+                    store->addPair(std::move(pair));
+                    view.picker.active = false;
+                    scroll = 0.f;
+                    setStatus(L"Window pair saved");
+                }
+                break;
+            case HitKind::PairsCard:
+                if (hit.index >= 0 && static_cast<size_t>(hit.index) < store->pairs.size()) {
+                    if (GetKeyState(VK_CONTROL) & 0x8000) {
+                        store->togglePairSelection(static_cast<size_t>(hit.index));
+                    } else if (activateAndTilePair(store->pairs[static_cast<size_t>(hit.index)], work)) {
+                        if (!view.pinned) setOpen(false);
+                    } else {
+                        setStatus(L"Could not restore pair windows");
+                    }
+                }
+                break;
+            case HitKind::PairsToggleSelect:
+                if (hit.index >= 0) store->togglePairSelection(static_cast<size_t>(hit.index));
+                break;
+            case HitKind::PairsPinItem:
+                if (hit.index >= 0 && store->togglePairPin(static_cast<size_t>(hit.index))) {
+                    const bool isNowPinned = store->pairs[static_cast<size_t>(hit.index)].pinned;
+                    setStatus(isNowPinned ? L"Pinned window pair" : L"Unpinned window pair");
+                }
+                break;
+            case HitKind::PairsPinSelected:
+                if (store->pinSelectedPairs()) {
+                    setStatus(store->allSelectedPairsPinned() ? L"Pinned selected pairs" : L"Unpinned selected pairs");
+                }
+                break;
+            case HitKind::PairsInvert:
+                store->invertPairSelection();
+                break;
+            case HitKind::PairsClear:
+                store->clearPairs();
+                scroll = 0.f;
+                break;
+            case HitKind::PairsSwap:
+                if (hit.index >= 0) store->swapPair(static_cast<size_t>(hit.index));
+                break;
+            case HitKind::PairsRemove:
+                if (hit.index >= 0) store->removePair(static_cast<size_t>(hit.index));
+                break;
+            case HitKind::PairsCardLeftMonitor:
+                if (hit.index >= 0) store->cyclePairMonitor(static_cast<size_t>(hit.index), false, enumerateMonitors());
+                break;
+            case HitKind::PairsCardLeftZone:
+                if (hit.index >= 0) store->cyclePairZone(static_cast<size_t>(hit.index), false);
+                break;
+            case HitKind::PairsCardRightMonitor:
+                if (hit.index >= 0) store->cyclePairMonitor(static_cast<size_t>(hit.index), true, enumerateMonitors());
+                break;
+            case HitKind::PairsCardRightZone:
+                if (hit.index >= 0) store->cyclePairZone(static_cast<size_t>(hit.index), true);
+                break;
+            case HitKind::None:
+                break;
+            }
+        }
+        pressedHit = {};
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_CLOSE:
+        setOpen(false);
+        return 0;
+    case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE:
+    case WM_DPICHANGED:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, m, p, l);
+}
+
+void PanelWindow::destroy() {
+    finishRename(false);
+    finishClipboardView();
+    finishHotkeyRecording(false);
+    if (hwnd) {
+        RevokeDragDrop(hwnd);
+        DestroyWindow(hwnd);
+    }
+}

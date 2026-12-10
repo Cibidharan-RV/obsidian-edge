@@ -1,0 +1,11 @@
+/build/
+/build-ninja/
+/out/
+.vs/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+

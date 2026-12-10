@@ -1,0 +1,83 @@
+#pragma once
+#include "Renderer.h"
+
+enum class DragContent;
+struct ShelfDragItem;
+
+constexpr UINT PanelDockChanged = WM_APP + 10;
+constexpr UINT PanelMonitorChanged = WM_APP + 11;
+constexpr UINT PanelThemeChanged = WM_APP + 13;
+constexpr UINT PanelPaletteChanged = WM_APP + 14;
+constexpr UINT PanelHotkeyChanged = WM_APP + 15;
+constexpr UINT PanelCaptureClipboardChanged = WM_APP + 16;
+constexpr UINT PanelKeepAwakeChanged = WM_APP + 17;
+constexpr UINT PanelAwakeModeChanged = WM_APP + 18;
+
+class PanelWindow {
+    HWND hwnd{};
+    HWND ownerHwnd{};
+    HWND renameEdit{};
+    HWND clipViewEdit{};
+    HFONT renameFont{};
+    HFONT clipViewFont{};
+    HBRUSH editBgBrush{};
+    WNDPROC prevEditProc{};
+    RECT work{};
+    UINT dpi{96};
+    bool left{}, opened{}, tracking{}, draggingOut{}, draggingOutShelf{}, draggingOutClipboard{};
+    Tab defaultTextTab{Tab::Notes};
+    PanelViewState view;
+    HitResult pressedHit{};
+    int pendingDragIndex{-1};
+    HitKind pendingDragKind{HitKind::None};
+    POINT dragStartClient{};
+    std::vector<ShelfDragItem> activeDragItems;
+    int activeDragClipboardIndex{-1};
+    bool activeDragClipboardMulti{};
+    double position{}, start{};
+    ULONGLONG started{};
+    Renderer renderer;
+    DropStore* store{};
+    float scroll{}, maximumScroll{};
+
+    void place();
+    void frame();
+    void setOpen(bool);
+    void checkLeave();
+    void switchTab(Tab next);
+    void setStatus(const std::wstring& msg);
+    void copyToClipboard(const std::wstring& text);
+    void updateDragHoverCoords(const POINTL* screenPt);
+    void updateActivationMode();
+    void refreshThemeBrush();
+    void beginRename(int index);
+    void finishRename(bool commit);
+    void beginClipboardView(int index);
+    void finishClipboardView();
+    void layoutClipboardViewer();
+    std::wstring selectedViewerText() const;
+    void beginHotkeyRecording();
+    void finishHotkeyRecording(bool cancelled = false);
+    HitResult hitAt(LPARAM lp) const;
+    LRESULT handle(UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK procedure(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK renameEditProcedure(HWND, UINT, WPARAM, LPARAM);
+
+public:
+    void dragHoverChanged(bool active, Tab destination);
+    void showDroppedItem(DragContent content, bool fromZipDrop = false);
+    void setDefaultTextDropTab(Tab next) { defaultTextTab = (next == Tab::Clipboard ? Tab::Clipboard : Tab::Notes); }
+    Tab activeTab() const { return view.tab; }
+    HWND handle() const { return hwnd; }
+    void syncDockSettings(bool dockLeft, std::wstring monitorPref);
+    void syncAppearance(ThemeMode mode, ColorPalette palette, std::wstring hotkeyLabel);
+    void syncCaptureClipboard(bool enabled);
+    void syncKeepAwake(bool active, AwakeMode mode);
+    void refresh();
+    bool create(HWND controller, DropStore& items);
+    void layout(RECT area, UINT scale, bool dockLeft);
+    bool isOpen() const { return opened; }
+    void toggle() { setOpen(!opened); }
+    void destroy();
+    ~PanelWindow();
+};
