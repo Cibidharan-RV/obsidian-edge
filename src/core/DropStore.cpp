@@ -356,12 +356,64 @@ std::wstring sanitizeFileName(std::wstring name) {
     if (clean == L"." || clean == L"..") clean.clear();
     return clean;
 }
+
+std::filesystem::path textDocsDir() {
+    wchar_t temp[MAX_PATH]{};
+    const DWORD len = GetTempPathW(MAX_PATH, temp);
+    if (!len || len >= MAX_PATH) return {};
+    return std::filesystem::path(temp) / L"EdgeShelf" / L"TextDocs";
+}
+
+std::pair<std::wstring, std::wstring> splitTextFileName(const std::wstring& requestedName) {
+    std::wstring clean = sanitizeFileName(requestedName);
+    if (clean.empty()) return {L"text_doc", L".txt"};
+    const size_t dot = clean.find_last_of(L'.');
+    if (dot == std::wstring::npos || dot == clean.size() - 1) return {clean, L".txt"};
+    if (dot == 0) return {L"", clean};
+    return {clean.substr(0, dot), clean.substr(dot)};
+}
+
+std::wstring buildUniqueTextCandidate(const std::wstring& requestedName,
+                                      const std::filesystem::path& dir,
+                                      const std::vector<ShelfEntry>& shelf) {
+    const auto [stem, ext] = splitTextFileName(requestedName);
+    auto isUsed = [&](const std::wstring& cand) {
+        for (const auto& entry : shelf) {
+            if (_wcsicmp(entry.effectiveName().c_str(), cand.c_str()) == 0) return true;
+        }
+        if (!dir.empty()) {
+            std::error_code ec;
+            if (std::filesystem::exists(dir / cand, ec)) return true;
+        }
+        return false;
+    };
+    const std::wstring first = stem + ext;
+    if (!isUsed(first)) return first;
+    for (int i = 2; i < 10000; ++i) {
+        const std::wstring cand = stem.empty()
+            ? (ext + L"_" + std::to_wstring(i))
+            : (stem + L"_" + std::to_wstring(i) + ext);
+        if (!isUsed(cand)) return cand;
+    }
+    return first;
+}
 }
 
 void DropStore::setScratchpad(std::filesystem::path path) {
     scratchpad = std::move(path);
     std::ifstream input(scratchpad, std::ios::binary);
     if (input) notes = decodeUtf8(std::string(std::istreambuf_iterator<char>(input), {}));
+}
+
+bool DropStore::setNotes(std::wstring text) {
+    if (text.size() > INT_MAX) return false;
+    if (!scratchpad.empty()) {
+        const std::string bytes = text.empty() ? std::string{} : encodeUtf8(text);
+        if (!text.empty() && bytes.empty()) return false;
+        if (!writeAtomicUtf8(scratchpad, bytes)) return false;
+    }
+    notes.swap(text);
+    return true;
 }
 
 bool DropStore::appendNote(const std::wstring& text) {
@@ -387,6 +439,23 @@ bool DropStore::moveNotesToClipboard() {
     if (notes.empty()) return false;
     addClipboardText(notes);
     return clearNotes();
+}
+
+std::wstring DropStore::suggestTextFileName(const std::wstring& requestedName) const {
+    return buildUniqueTextCandidate(requestedName, textDocsDir(), shelf);
+}
+
+std::filesystem::path DropStore::saveTextToShelf(const std::wstring& text, const std::wstring& requestedName) {
+    if (text.empty() || text.size() > INT_MAX) return {};
+    const auto dir = textDocsDir();
+    if (dir.empty()) return {};
+    const std::wstring fileName = buildUniqueTextCandidate(requestedName, dir, shelf);
+    const std::filesystem::path target = dir / fileName;
+    const std::string bytes = encodeUtf8(text);
+    if (bytes.empty() || !writeAtomicUtf8(target, bytes)) return {};
+    auto pos = std::find_if(shelf.begin(), shelf.end(), [](const ShelfEntry& e) { return !e.pinned; });
+    shelf.insert(pos, ShelfEntry{target, true, fileName, false});
+    return target;
 }
 
 void DropStore::setPinnedPath(std::filesystem::path path) {
@@ -729,6 +798,15 @@ void DropStore::addClipboardText(std::wstring text) {
             ++cIt;
         }
     }
+}
+
+bool DropStore::updateClipboardEntry(size_t index, std::wstring text) {
+    if (index >= clipboard.size()) return false;
+    if (text.size() > 32768) text.resize(32768);
+    if (clipboard[index].text == text) return true;
+    clipboard[index].text = std::move(text);
+    if (clipboard[index].pinned) savePinned();
+    return true;
 }
 
 bool DropStore::removeClipboardEntry(size_t index) {

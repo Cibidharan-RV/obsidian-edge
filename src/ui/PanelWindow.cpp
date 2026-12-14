@@ -11,10 +11,39 @@
 #include <cstdlib>
 
 namespace {
-constexpr UINT_PTR motion = 1, collapse = 2, dragSwitch = 3, statusClear = 4;
+constexpr UINT_PTR motion = 1, collapse = 2, dragSwitch = 3, statusClear = 4, notesSave = 5;
 
 COLORREF toColorRef(UINT32 rgb) {
     return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+}
+
+std::wstring normalizeCrLf(const std::wstring& src) {
+    std::wstring normalized;
+    normalized.reserve(src.size());
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (src[i] == L'\n' && (i == 0 || src[i - 1] != L'\r')) normalized += L"\r\n";
+        else normalized.push_back(src[i]);
+    }
+    return normalized;
+}
+
+std::wstring readEditText(HWND edit) {
+    if (!edit) return {};
+    const int len = GetWindowTextLengthW(edit);
+    if (len <= 0) return {};
+    std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
+    GetWindowTextW(edit, buf.data(), len + 1);
+    buf.resize(static_cast<size_t>(len));
+    return buf;
+}
+
+void positionChildDip(HWND child, UINT dpi, D2D1_RECT_F dip) {
+    if (!child || dip.right <= dip.left || dip.bottom <= dip.top) return;
+    const int x = MulDiv(static_cast<int>(std::lround(dip.left)), static_cast<int>(dpi), 96);
+    const int y = MulDiv(static_cast<int>(std::lround(dip.top)), static_cast<int>(dpi), 96);
+    const int w = std::max(40, MulDiv(static_cast<int>(std::lround(dip.right - dip.left)), static_cast<int>(dpi), 96));
+    const int h = std::max(18, MulDiv(static_cast<int>(std::lround(dip.bottom - dip.top)), static_cast<int>(dpi), 96));
+    SetWindowPos(child, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 }
 
@@ -52,7 +81,8 @@ void PanelWindow::refreshThemeBrush() {
 
 void PanelWindow::updateActivationMode() {
     if (!hwnd) return;
-    const bool allowFocus = (renameEdit != nullptr) || (clipViewEdit != nullptr) || view.recordingHotkey;
+    const bool allowFocus = (renameEdit != nullptr) || (clipViewEdit != nullptr) ||
+                            (notesEdit != nullptr) || (textExportEdit != nullptr) || view.recordingHotkey;
     const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     const LONG_PTR next = allowFocus ? (ex & ~WS_EX_NOACTIVATE) : (ex | WS_EX_NOACTIVATE);
     if (next != ex) SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
@@ -77,7 +107,9 @@ void PanelWindow::syncAppearance(ThemeMode mode, ColorPalette palette, std::wstr
         const BOOL dark = view.colors.dark ? TRUE : FALSE;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         if (clipViewEdit) InvalidateRect(clipViewEdit, nullptr, TRUE);
+        if (notesEdit) InvalidateRect(notesEdit, nullptr, TRUE);
         if (renameEdit) InvalidateRect(renameEdit, nullptr, TRUE);
+        if (textExportEdit) InvalidateRect(textExportEdit, nullptr, TRUE);
         if (opened || position > 0) InvalidateRect(hwnd, nullptr, FALSE);
     }
 }
@@ -98,15 +130,19 @@ void PanelWindow::dragHoverChanged(bool active, Tab destination) {
     KillTimer(hwnd, collapse);
     if (active) {
         finishRename(true);
+        finishTextExport(false);
         finishClipboardView();
         finishHotkeyRecording(true);
+        view.openDropdown = SettingsDropdown::None;
         if (view.tab != destination) {
             scroll = 0;
             view.picker.active = false;
         }
         view.dockOverlayOpen = false;
+        if (destination != Tab::Notes) finishNotesEditor(true);
         view.tab = destination;
         setOpen(true);
+        if (destination == Tab::Notes) ensureNotesEditor();
         InvalidateRect(hwnd, nullptr, FALSE);
     } else {
         view.dragTabCandidate = -1;
@@ -119,17 +155,26 @@ void PanelWindow::dragHoverChanged(bool active, Tab destination) {
 
 void PanelWindow::showDroppedItem(DragContent content, bool fromZipDrop) {
     if (fromZipDrop) {
+        finishNotesEditor(true);
         view.tab = Tab::Shelf;
         scroll = 0.f;
         if (!store->shelf.empty()) setStatus(L"Zipped to " + store->shelf.front().effectiveName());
     } else if (view.tab == Tab::Notes) {
+        syncNotesEditorText();
         scroll = FLT_MAX;
     } else if (view.tab == Tab::Clipboard && content == DragContent::Text) {
         scroll = 0.f;
     } else if (content == DragContent::Text) {
         view.tab = defaultTextTab;
+        if (defaultTextTab == Tab::Notes) {
+            ensureNotesEditor();
+            syncNotesEditorText();
+        } else {
+            finishNotesEditor(true);
+        }
         scroll = (defaultTextTab == Tab::Clipboard) ? 0.f : FLT_MAX;
     } else {
+        finishNotesEditor(true);
         view.tab = Tab::Shelf;
         scroll = 0.f;
     }
@@ -137,14 +182,18 @@ void PanelWindow::showDroppedItem(DragContent content, bool fromZipDrop) {
 }
 
 void PanelWindow::refresh() {
+    if (notesEdit && view.tab == Tab::Notes && !view.dockOverlayOpen) syncNotesEditorText();
     if (opened || position > 0) InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 void PanelWindow::switchTab(Tab next) {
     finishRename(true);
+    finishTextExport(false);
     finishClipboardView();
     finishHotkeyRecording(true);
+    view.openDropdown = SettingsDropdown::None;
     view.dockOverlayOpen = false;
+    if (next != Tab::Notes) finishNotesEditor(true);
     if (view.tab != next) {
         view.tab = next;
         scroll = 0.f;
@@ -152,6 +201,7 @@ void PanelWindow::switchTab(Tab next) {
         if (next != Tab::Pairs) view.picker.active = false;
         else if (view.picker.active) view.picker.liveWindows = enumerateOpenWindows();
     }
+    if (next == Tab::Notes && opened) ensureNotesEditor();
 }
 
 void PanelWindow::setStatus(const std::wstring& msg) {
@@ -159,6 +209,7 @@ void PanelWindow::setStatus(const std::wstring& msg) {
     SetTimer(hwnd, statusClear, 2400, nullptr);
     InvalidateRect(hwnd, nullptr, FALSE);
     layoutClipboardViewer();
+    layoutNotesEditor();
 }
 
 void PanelWindow::copyToClipboard(const std::wstring& text) {
@@ -288,6 +339,7 @@ LRESULT CALLBACK PanelWindow::renameEditProcedure(HWND edit, UINT msg, WPARAM wp
 void PanelWindow::beginClipboardView(int index) {
     if (!store || index < 0 || static_cast<size_t>(index) >= store->clipboard.size()) return;
     finishClipboardView();
+    finishTextExport(false);
     view.viewingClipboardIndex = index;
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
@@ -303,22 +355,17 @@ void PanelWindow::beginClipboardView(int index) {
     const int w = std::max(40, MulDiv(static_cast<int>(std::lround(dip.right - dip.left)), static_cast<int>(dpi), 96));
     const int h = std::max(40, MulDiv(static_cast<int>(std::lround(dip.bottom - dip.top)), static_cast<int>(dpi), 96));
 
-    // Normalize line endings to \r\n for Win32 multiline EDIT
-    const std::wstring& src = store->clipboard[static_cast<size_t>(index)].text;
-    std::wstring normalized;
-    normalized.reserve(src.size());
-    for (size_t i = 0; i < src.size(); ++i) {
-        if (src[i] == L'\n' && (i == 0 || src[i - 1] != L'\r')) normalized += L"\r\n";
-        else normalized.push_back(src[i]);
-    }
-
+    const std::wstring normalized = normalizeCrLf(store->clipboard[static_cast<size_t>(index)].text);
     clipViewEdit = CreateWindowExW(0, L"EDIT", normalized.c_str(),
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
         x, y, w, h, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!clipViewEdit) {
         view.viewingClipboardIndex = -1;
         return;
     }
+    SetWindowLongPtrW(clipViewEdit, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    prevClipEditProc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(clipViewEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(multilineEditProcedure)));
     updateActivationMode();
 
     if (clipViewFont) DeleteObject(clipViewFont);
@@ -336,18 +383,15 @@ void PanelWindow::layoutClipboardViewer() {
     if (!clipViewEdit) return;
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
-    const D2D1_RECT_F dip = renderer.clipViewRect();
-    if (dip.right > dip.left && dip.bottom > dip.top) {
-        const int x = MulDiv(static_cast<int>(std::lround(dip.left)), static_cast<int>(dpi), 96);
-        const int y = MulDiv(static_cast<int>(std::lround(dip.top)), static_cast<int>(dpi), 96);
-        const int w = std::max(40, MulDiv(static_cast<int>(std::lround(dip.right - dip.left)), static_cast<int>(dpi), 96));
-        const int h = std::max(40, MulDiv(static_cast<int>(std::lround(dip.bottom - dip.top)), static_cast<int>(dpi), 96));
-        SetWindowPos(clipViewEdit, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-    }
+    positionChildDip(clipViewEdit, dpi, renderer.clipViewRect());
 }
 
 void PanelWindow::finishClipboardView() {
     if (clipViewEdit) {
+        if (prevClipEditProc) {
+            SetWindowLongPtrW(clipViewEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prevClipEditProc));
+            prevClipEditProc = nullptr;
+        }
         DestroyWindow(clipViewEdit);
         clipViewEdit = nullptr;
     }
@@ -360,11 +404,232 @@ std::wstring PanelWindow::selectedViewerText() const {
     DWORD startSel = 0, endSel = 0;
     SendMessageW(clipViewEdit, EM_GETSEL, reinterpret_cast<WPARAM>(&startSel), reinterpret_cast<LPARAM>(&endSel));
     if (endSel <= startSel) return {};
-    const int len = GetWindowTextLengthW(clipViewEdit);
-    if (len <= 0 || endSel > static_cast<DWORD>(len)) return {};
-    std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
-    GetWindowTextW(clipViewEdit, buf.data(), len + 1);
+    const std::wstring buf = readEditText(clipViewEdit);
+    if (endSel > buf.size()) return {};
     return buf.substr(startSel, endSel - startSel);
+}
+
+void PanelWindow::ensureNotesEditor() {
+    if (!store || view.tab != Tab::Notes || view.dockOverlayOpen || !hwnd) return;
+    if (notesEdit) {
+        layoutNotesEditor();
+        return;
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+    UpdateWindow(hwnd);
+
+    const D2D1_RECT_F dip = renderer.notesRect();
+    if (dip.right <= dip.left || dip.bottom <= dip.top) return;
+
+    const int x = MulDiv(static_cast<int>(std::lround(dip.left)), static_cast<int>(dpi), 96);
+    const int y = MulDiv(static_cast<int>(std::lround(dip.top)), static_cast<int>(dpi), 96);
+    const int w = std::max(40, MulDiv(static_cast<int>(std::lround(dip.right - dip.left)), static_cast<int>(dpi), 96));
+    const int h = std::max(40, MulDiv(static_cast<int>(std::lround(dip.bottom - dip.top)), static_cast<int>(dpi), 96));
+
+    const std::wstring normalized = normalizeCrLf(store->notes);
+    notesEdit = CreateWindowExW(0, L"EDIT", normalized.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+        x, y, w, h, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!notesEdit) return;
+
+    SetWindowLongPtrW(notesEdit, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    prevNotesEditProc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(notesEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(multilineEditProcedure)));
+    updateActivationMode();
+
+    if (!clipViewFont) {
+        clipViewFont = CreateFontW(-MulDiv(13, static_cast<int>(dpi), 96), 0, 0, 0, FW_NORMAL,
+            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    }
+    if (clipViewFont) SendMessageW(notesEdit, WM_SETFONT, reinterpret_cast<WPARAM>(clipViewFont), TRUE);
+    if (ownerHwnd) RegisterPanelChildDropTarget(notesEdit, hwnd, ownerHwnd, *store);
+}
+
+void PanelWindow::layoutNotesEditor() {
+    if (!notesEdit) return;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    UpdateWindow(hwnd);
+    positionChildDip(notesEdit, dpi, renderer.notesRect());
+}
+
+void PanelWindow::syncNotesEditorText() {
+    if (!notesEdit || !store) return;
+    const std::wstring targetText = normalizeCrLf(store->notes);
+    if (readEditText(notesEdit) == targetText) return;
+    updatingNotesText = true;
+    SetWindowTextW(notesEdit, targetText.c_str());
+    updatingNotesText = false;
+}
+
+void PanelWindow::finishNotesEditor(bool flushToDisk) {
+    KillTimer(hwnd, notesSave);
+    if (!notesEdit) return;
+    if (flushToDisk && store) {
+        store->setNotes(readEditText(notesEdit));
+    }
+    if (prevNotesEditProc) {
+        SetWindowLongPtrW(notesEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prevNotesEditProc));
+        prevNotesEditProc = nullptr;
+    }
+    RevokeDragDrop(notesEdit);
+    DestroyWindow(notesEdit);
+    notesEdit = nullptr;
+    updateActivationMode();
+}
+
+std::wstring PanelWindow::pendingExportText() const {
+    if (!store) return {};
+    switch (view.textExportSource) {
+    case TextExportSource::ClipboardSelected:
+        return store->joinedSelectedClipboard();
+    case TextExportSource::ClipboardItem:
+        if (view.textExportIndex >= 0 && static_cast<size_t>(view.textExportIndex) < store->clipboard.size()) {
+            return store->clipboard[static_cast<size_t>(view.textExportIndex)].text;
+        }
+        return {};
+    case TextExportSource::ClipboardViewer: {
+        const std::wstring sel = selectedViewerText();
+        if (!sel.empty()) return sel;
+        if (view.viewingClipboardIndex >= 0 &&
+            static_cast<size_t>(view.viewingClipboardIndex) < store->clipboard.size()) {
+            return store->clipboard[static_cast<size_t>(view.viewingClipboardIndex)].text;
+        }
+        return {};
+    }
+    case TextExportSource::Notes:
+        return notesEdit ? readEditText(notesEdit) : store->notes;
+    case TextExportSource::None:
+        return {};
+    }
+    return {};
+}
+
+void PanelWindow::beginTextExport(TextExportSource src, int index) {
+    if (!store) return;
+    finishTextExport(false);
+    finishRename(true);
+    view.textExportSource = src;
+    view.textExportIndex = index;
+    if (pendingExportText().empty()) {
+        view.textExportSource = TextExportSource::None;
+        view.textExportIndex = -1;
+        setStatus(L"No text to save as file");
+        return;
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+    UpdateWindow(hwnd);
+    if (view.viewingClipboardIndex >= 0) layoutClipboardViewer();
+    if (notesEdit) layoutNotesEditor();
+
+    const D2D1_RECT_F dip = renderer.exportNameRect();
+    if (dip.right <= dip.left || dip.bottom <= dip.top) {
+        view.textExportSource = TextExportSource::None;
+        view.textExportIndex = -1;
+        return;
+    }
+    const int x = MulDiv(static_cast<int>(std::lround(dip.left)), static_cast<int>(dpi), 96);
+    const int y = MulDiv(static_cast<int>(std::lround(dip.top)), static_cast<int>(dpi), 96);
+    const int w = std::max(40, MulDiv(static_cast<int>(std::lround(dip.right - dip.left)), static_cast<int>(dpi), 96));
+    const int h = std::max(18, MulDiv(static_cast<int>(std::lround(dip.bottom - dip.top)), static_cast<int>(dpi), 96));
+
+    const std::wstring suggested = store->suggestTextFileName();
+    textExportEdit = CreateWindowExW(0, L"EDIT", suggested.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+        x, y, w, h, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!textExportEdit) {
+        view.textExportSource = TextExportSource::None;
+        view.textExportIndex = -1;
+        return;
+    }
+
+    updateActivationMode();
+    SetWindowLongPtrW(textExportEdit, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    prevExportEditProc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(textExportEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(exportEditProcedure)));
+
+    if (!renameFont) {
+        renameFont = CreateFontW(-MulDiv(13, static_cast<int>(dpi), 96), 0, 0, 0, FW_SEMIBOLD,
+            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    }
+    if (renameFont) SendMessageW(textExportEdit, WM_SETFONT, reinterpret_cast<WPARAM>(renameFont), TRUE);
+
+    SetForegroundWindow(hwnd);
+    SetFocus(textExportEdit);
+    const auto stemLen = std::filesystem::path(suggested).stem().wstring().size();
+    SendMessageW(textExportEdit, EM_SETSEL, 0, stemLen > 0 ? static_cast<LPARAM>(stemLen) : -1);
+}
+
+void PanelWindow::layoutTextExportEdit() {
+    if (!textExportEdit) return;
+    positionChildDip(textExportEdit, dpi, renderer.exportNameRect());
+}
+
+void PanelWindow::finishTextExport(bool commit) {
+    if (!textExportEdit && view.textExportSource == TextExportSource::None) return;
+    HWND edit = textExportEdit;
+    textExportEdit = nullptr;
+
+    std::wstring savedName;
+    bool ok = false;
+    if (commit && store && edit) {
+        const std::wstring requested = readEditText(edit);
+        const std::wstring text = pendingExportText();
+        const auto saved = store->saveTextToShelf(text, requested);
+        if (!saved.empty()) {
+            savedName = saved.filename().wstring();
+            ok = true;
+        }
+    }
+
+    view.textExportSource = TextExportSource::None;
+    view.textExportIndex = -1;
+
+    if (edit) {
+        if (prevExportEditProc) {
+            SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prevExportEditProc));
+            prevExportEditProc = nullptr;
+        }
+        DestroyWindow(edit);
+    }
+    updateActivationMode();
+    InvalidateRect(hwnd, nullptr, FALSE);
+    if (clipViewEdit) layoutClipboardViewer();
+    if (notesEdit) layoutNotesEditor();
+    if (commit) setStatus(ok ? (L"Saved to Shelf: " + savedName) : L"Could not save text file");
+}
+
+LRESULT CALLBACK PanelWindow::multilineEditProcedure(HWND edit, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* self = reinterpret_cast<PanelWindow*>(GetWindowLongPtrW(edit, GWLP_USERDATA));
+    WNDPROC prev = self ? (edit == self->notesEdit ? self->prevNotesEditProc : self->prevClipEditProc) : nullptr;
+    if (!self || !prev) return DefWindowProcW(edit, msg, wp, lp);
+    if (msg == WM_KEYDOWN && wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+        return 0;
+    }
+    return CallWindowProcW(prev, edit, msg, wp, lp);
+}
+
+LRESULT CALLBACK PanelWindow::exportEditProcedure(HWND edit, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* self = reinterpret_cast<PanelWindow*>(GetWindowLongPtrW(edit, GWLP_USERDATA));
+    if (!self || !self->prevExportEditProc) return DefWindowProcW(edit, msg, wp, lp);
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_RETURN) {
+            self->finishTextExport(true);
+            return 0;
+        }
+        if (wp == VK_ESCAPE) {
+            self->finishTextExport(false);
+            return 0;
+        }
+        if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+            return 0;
+        }
+    }
+    if (msg == WM_GETDLGCODE) return DLGC_WANTALLKEYS;
+    return CallWindowProcW(self->prevExportEditProc, edit, msg, wp, lp);
 }
 
 void PanelWindow::beginHotkeyRecording() {
@@ -423,7 +688,12 @@ void PanelWindow::layout(RECT area, UINT scale, bool dockLeft) {
     dpi = scale;
     left = dockLeft;
     view.dockLeft = dockLeft;
-    if (opened || position > 0) place();
+    if (opened || position > 0) {
+        place();
+        if (clipViewEdit) layoutClipboardViewer();
+        if (notesEdit) layoutNotesEditor();
+        if (textExportEdit) layoutTextExportEdit();
+    }
 }
 
 void PanelWindow::place() {
@@ -446,8 +716,11 @@ void PanelWindow::setOpen(bool value) {
     if (value == opened) return;
     if (!value) {
         finishRename(true);
+        finishTextExport(false);
+        finishNotesEditor(true);
         finishClipboardView();
         finishHotkeyRecording(false);
+        view.openDropdown = SettingsDropdown::None;
     }
     if (value && !renderer.initialize()) {
         renderer = Renderer{};
@@ -487,6 +760,7 @@ void PanelWindow::frame() {
             pendingDragIndex = -1;
             pendingDragKind = HitKind::None;
         } else {
+            if (view.tab == Tab::Notes && !view.dockOverlayOpen) ensureNotesEditor();
             checkLeave();
         }
     } else {
@@ -502,8 +776,11 @@ void PanelWindow::checkLeave() {
     GetWindowRect(hwnd, &rect);
     GetCursorPos(&pt);
     if (opened && !view.pinned && !view.dragHovering && !draggingOut &&
-        !renameEdit && !clipViewEdit && !view.recordingHotkey && !PtInRect(&rect, pt))
+        !renameEdit && !clipViewEdit && !textExportEdit && !view.recordingHotkey &&
+        view.openDropdown == SettingsDropdown::None && !PtInRect(&rect, pt)) {
+        if (notesEdit && GetFocus() == notesEdit) return;
         SetTimer(hwnd, collapse, 400, nullptr);
+    }
 }
 
 HitResult PanelWindow::hitAt(LPARAM lp) const {
@@ -525,15 +802,43 @@ LRESULT CALLBACK PanelWindow::procedure(HWND w, UINT m, WPARAM p, LPARAM l) {
 
 LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
     switch (m) {
-    case WM_MOUSEACTIVATE:
-        return (renameEdit || clipViewEdit || view.recordingHotkey) ? MA_ACTIVATE : MA_NOACTIVATE;
+    case WM_MOUSEACTIVATE: {
+        POINT pt{};
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        HWND child = ChildWindowFromPointEx(hwnd, pt, CWP_SKIPINVISIBLE);
+        const bool overChild = (child && child != hwnd);
+        return (overChild || renameEdit || textExportEdit || view.recordingHotkey) ? MA_ACTIVATE : MA_NOACTIVATE;
+    }
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC:
-        if (reinterpret_cast<HWND>(l) == renameEdit || reinterpret_cast<HWND>(l) == clipViewEdit) {
+        if (reinterpret_cast<HWND>(l) == renameEdit ||
+            reinterpret_cast<HWND>(l) == clipViewEdit ||
+            reinterpret_cast<HWND>(l) == notesEdit ||
+            reinterpret_cast<HWND>(l) == textExportEdit) {
             HDC hdc = reinterpret_cast<HDC>(p);
             SetTextColor(hdc, toColorRef(view.colors.primary));
             SetBkColor(hdc, toColorRef(view.colors.surfaceAlt));
             return reinterpret_cast<LRESULT>(editBgBrush ? editBgBrush : GetStockObject(BLACK_BRUSH));
+        }
+        break;
+    case WM_COMMAND:
+        if (HIWORD(p) == EN_CHANGE && store) {
+            HWND srcEdit = reinterpret_cast<HWND>(l);
+            if (srcEdit == notesEdit && !updatingNotesText) {
+                const bool wasEmpty = store->notes.empty();
+                store->notes = readEditText(notesEdit);
+                SetTimer(hwnd, notesSave, 350, nullptr);
+                if (wasEmpty != store->notes.empty()) {
+                    const RECT topBand{0, 0, 10000, MulDiv(78, static_cast<int>(dpi), 96)};
+                    InvalidateRect(hwnd, &topBand, FALSE);
+                }
+                return 0;
+            }
+            if (srcEdit == clipViewEdit && view.viewingClipboardIndex >= 0) {
+                store->updateClipboardEntry(static_cast<size_t>(view.viewingClipboardIndex), readEditText(clipViewEdit));
+                return 0;
+            }
         }
         break;
     case WM_ACTIVATE:
@@ -616,6 +921,8 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
         }
         if (moved) {
             view.tab = Tab::Notes;
+            ensureNotesEditor();
+            syncNotesEditorText();
             scroll = FLT_MAX;
             setStatus(L"Moved to Notes");
             return 1;
@@ -651,8 +958,11 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                     view.picker.active = false;
                 }
                 view.dockOverlayOpen = false;
+                view.openDropdown = SettingsDropdown::None;
+                if (destination != Tab::Notes) finishNotesEditor(true);
                 view.tab = destination;
                 setOpen(true);
+                if (destination == Tab::Notes) ensureNotesEditor();
             }
             updateDragHoverCoords(reinterpret_cast<const POINTL*>(l));
         }
@@ -667,7 +977,9 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
             GetCursorPos(&pt);
             GetWindowRect(hwnd, &r);
             if (!view.pinned && !view.dragHovering && !draggingOut &&
-                !renameEdit && !clipViewEdit && !view.recordingHotkey && !PtInRect(&r, pt)) {
+                !renameEdit && !clipViewEdit && !textExportEdit && !view.recordingHotkey &&
+                view.openDropdown == SettingsDropdown::None &&
+                !(notesEdit && GetFocus() == notesEdit) && !PtInRect(&r, pt)) {
                 setOpen(false);
             } else if (opened && PtInRect(&r, pt) && !tracking) {
                 TRACKMOUSEEVENT e{sizeof(e), TME_LEAVE, hwnd, 0};
@@ -687,10 +999,16 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
             view.statusText.clear();
             InvalidateRect(hwnd, nullptr, FALSE);
             layoutClipboardViewer();
+            layoutNotesEditor();
+        }
+        if (p == notesSave) {
+            KillTimer(hwnd, notesSave);
+            if (notesEdit && store) store->setNotes(readEditText(notesEdit));
         }
         return 0;
     case WM_MOUSEWHEEL:
         finishRename(true);
+        view.openDropdown = SettingsDropdown::None;
         scroll = std::clamp(scroll - 48.f * GET_WHEEL_DELTA_WPARAM(p) / WHEEL_DELTA, 0.f, maximumScroll);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -826,38 +1144,68 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 break;
             case HitKind::DockSettings:
                 finishRename(true);
+                finishTextExport(false);
+                finishNotesEditor(true);
                 finishClipboardView();
                 finishHotkeyRecording(false);
+                view.openDropdown = SettingsDropdown::None;
                 view.dockOverlayOpen = !view.dockOverlayOpen;
                 scroll = 0.f;
                 if (view.dockOverlayOpen) view.monitors = enumerateMonitors();
+                else if (view.tab == Tab::Notes) ensureNotesEditor();
                 break;
             case HitKind::DockClose:
                 finishHotkeyRecording(false);
+                view.openDropdown = SettingsDropdown::None;
                 view.dockOverlayOpen = false;
                 scroll = 0.f;
+                if (view.tab == Tab::Notes) ensureNotesEditor();
+                break;
+            case HitKind::SettingsDropdownEdge:
+                view.openDropdown = (view.openDropdown == SettingsDropdown::Edge) ? SettingsDropdown::None : SettingsDropdown::Edge;
+                break;
+            case HitKind::SettingsDropdownMonitor:
+                view.monitors = enumerateMonitors();
+                view.openDropdown = (view.openDropdown == SettingsDropdown::Monitor) ? SettingsDropdown::None : SettingsDropdown::Monitor;
+                break;
+            case HitKind::SettingsDropdownTheme:
+                view.openDropdown = (view.openDropdown == SettingsDropdown::Theme) ? SettingsDropdown::None : SettingsDropdown::Theme;
+                break;
+            case HitKind::SettingsDropdownPalette:
+                view.openDropdown = (view.openDropdown == SettingsDropdown::Palette) ? SettingsDropdown::None : SettingsDropdown::Palette;
+                break;
+            case HitKind::SettingsDropdownAwakeMode:
+                view.openDropdown = (view.openDropdown == SettingsDropdown::AwakeMode) ? SettingsDropdown::None : SettingsDropdown::AwakeMode;
+                break;
+            case HitKind::SettingsDropdownHotkeyPreset:
+                view.openDropdown = (view.openDropdown == SettingsDropdown::HotkeyPreset) ? SettingsDropdown::None : SettingsDropdown::HotkeyPreset;
                 break;
             case HitKind::DockLeftEdge:
                 view.dockLeft = true;
+                view.openDropdown = SettingsDropdown::None;
                 if (ownerHwnd) SendMessageW(ownerHwnd, PanelDockChanged, 1, 0);
                 setStatus(L"Docked to left edge");
                 break;
             case HitKind::DockRightEdge:
                 view.dockLeft = false;
+                view.openDropdown = SettingsDropdown::None;
                 if (ownerHwnd) SendMessageW(ownerHwnd, PanelDockChanged, 0, 0);
                 setStatus(L"Docked to right edge");
                 break;
             case HitKind::DockMonitorPrimary:
                 view.monitorPref = L"Primary";
+                view.openDropdown = SettingsDropdown::None;
                 if (ownerHwnd) SendMessageW(ownerHwnd, PanelMonitorChanged, 0, 0);
                 setStatus(L"Moved to Primary monitor");
                 break;
             case HitKind::DockMonitorFollow:
                 view.monitorPref = L"FollowPointer";
+                view.openDropdown = SettingsDropdown::None;
                 if (ownerHwnd) SendMessageW(ownerHwnd, PanelMonitorChanged, 1, 0);
-                setStatus(L"Panel follows pointer monitor");
+                setStatus(L"Panel follows focus window & pointer");
                 break;
             case HitKind::DockMonitorSpecific:
+                view.openDropdown = SettingsDropdown::None;
                 if (hit.index >= 0 && static_cast<size_t>(hit.index) < view.monitors.size()) {
                     view.monitorPref = view.monitors[static_cast<size_t>(hit.index)].deviceName;
                     if (ownerHwnd) SendMessageW(ownerHwnd, PanelMonitorChanged, 2,
@@ -866,18 +1214,22 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 }
                 break;
             case HitKind::SettingsThemeSystem:
+                view.openDropdown = SettingsDropdown::None;
                 if (ownerHwnd) SendMessageW(ownerHwnd, PanelThemeChanged, static_cast<WPARAM>(ThemeMode::System), 0);
                 setStatus(L"Theme: System");
                 break;
             case HitKind::SettingsThemeDark:
+                view.openDropdown = SettingsDropdown::None;
                 if (ownerHwnd) SendMessageW(ownerHwnd, PanelThemeChanged, static_cast<WPARAM>(ThemeMode::Dark), 0);
                 setStatus(L"Theme: Dark");
                 break;
             case HitKind::SettingsThemeLight:
+                view.openDropdown = SettingsDropdown::None;
                 if (ownerHwnd) SendMessageW(ownerHwnd, PanelThemeChanged, static_cast<WPARAM>(ThemeMode::Light), 0);
                 setStatus(L"Theme: Light");
                 break;
             case HitKind::SettingsPalette:
+                view.openDropdown = SettingsDropdown::None;
                 if (hit.index >= 0 && hit.index <= 6 && ownerHwnd) {
                     const auto pal = static_cast<ColorPalette>(hit.index);
                     SendMessageW(ownerHwnd, PanelPaletteChanged, static_cast<WPARAM>(pal), 0);
@@ -885,28 +1237,43 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 }
                 break;
             case HitKind::SettingsHotkeyRecord:
+                view.openDropdown = SettingsDropdown::None;
                 pressedHit = {};
                 beginHotkeyRecording();
                 return 0;
             case HitKind::SettingsHotkeyPreset:
+                view.openDropdown = SettingsDropdown::None;
                 if (ownerHwnd) {
-                    const UINT mods = hit.index == 0 ? (MOD_WIN | MOD_SHIFT) : MOD_ALT;
-                    const UINT vk = hit.index == 0 ? 'E' : VK_SPACE;
+                    UINT mods = (MOD_WIN | MOD_SHIFT);
+                    UINT vk = 'E';
+                    if (hit.index == 1) { mods = MOD_ALT; vk = VK_SPACE; }
+                    else if (hit.index == 2) { mods = (MOD_CONTROL | MOD_ALT); vk = 'E'; }
                     const LRESULT ok = SendMessageW(ownerHwnd, PanelHotkeyChanged, mods, static_cast<LPARAM>(vk));
                     setStatus(ok ? (L"Shortcut set: " + view.hotkeyLabel) : L"Shortcut unavailable");
                 }
                 break;
             case HitKind::SettingsCaptureClipboard:
+                view.openDropdown = SettingsDropdown::None;
                 view.captureClipboard = !view.captureClipboard;
                 if (ownerHwnd) SendMessageW(ownerHwnd, PanelCaptureClipboardChanged, view.captureClipboard ? 1 : 0, 0);
                 setStatus(view.captureClipboard ? L"System copy capture: ON" : L"System copy capture: OFF");
                 break;
+            case HitKind::SettingsKeepAwakeToggle:
+                view.openDropdown = SettingsDropdown::None;
+                view.keepAwake = !view.keepAwake;
+                if (ownerHwnd) SendMessageW(ownerHwnd, PanelKeepAwakeChanged, view.keepAwake ? 1 : 0, 0);
+                setStatus(view.keepAwake
+                    ? (view.awakeMode == AwakeMode::AntiIdle ? L"Screen Awake: ON (+ Anti-Idle)" : L"Screen Awake: ON")
+                    : L"Screen Awake: OFF");
+                break;
             case HitKind::SettingsAwakePower:
+                view.openDropdown = SettingsDropdown::None;
                 view.awakeMode = AwakeMode::Power;
                 if (ownerHwnd) SendMessageW(ownerHwnd, PanelAwakeModeChanged, static_cast<WPARAM>(AwakeMode::Power), 0);
                 setStatus(L"Awake mode: Display Power");
                 break;
             case HitKind::SettingsAwakeAntiIdle:
+                view.openDropdown = SettingsDropdown::None;
                 view.awakeMode = AwakeMode::AntiIdle;
                 if (ownerHwnd) SendMessageW(ownerHwnd, PanelAwakeModeChanged, static_cast<WPARAM>(AwakeMode::AntiIdle), 0);
                 setStatus(L"Awake mode: Display Power + Anti-Idle");
@@ -985,6 +1352,7 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 }
                 break;
             case HitKind::ClipboardViewBack:
+                finishTextExport(false);
                 finishClipboardView();
                 break;
             case HitKind::ClipboardViewCopy:
@@ -1005,12 +1373,17 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                     } else {
                         const size_t idx = static_cast<size_t>(view.viewingClipboardIndex);
                         if (store->moveClipboardEntryToNotes(idx)) {
+                            finishTextExport(false);
                             finishClipboardView();
                             setStatus(L"Moved entry to Notes");
                         }
                     }
                 }
                 break;
+            case HitKind::ClipboardViewSaveToFile:
+                pressedHit = {};
+                beginTextExport(TextExportSource::ClipboardViewer, view.viewingClipboardIndex);
+                return 0;
             case HitKind::ClipboardViewPin:
                 if (view.viewingClipboardIndex >= 0 &&
                     store->toggleClipboardPin(static_cast<size_t>(view.viewingClipboardIndex))) {
@@ -1018,6 +1391,17 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                     setStatus(isNowPinned ? L"Pinned entry to Clipboard" : L"Unpinned Clipboard entry");
                 }
                 break;
+            case HitKind::ClipboardSaveItemToFile:
+                if (hit.index >= 0) {
+                    pressedHit = {};
+                    beginTextExport(TextExportSource::ClipboardItem, hit.index);
+                    return 0;
+                }
+                break;
+            case HitKind::ClipboardSaveSelectedToFile:
+                pressedHit = {};
+                beginTextExport(TextExportSource::ClipboardSelected, -1);
+                return 0;
             case HitKind::ClipboardToggleSelect:
                 if (hit.index >= 0) store->toggleClipboardSelection(static_cast<size_t>(hit.index));
                 break;
@@ -1049,27 +1433,50 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 store->invertClipboardSelection();
                 break;
             case HitKind::ClipboardRemove:
-                if (hit.index >= 0) store->removeClipboardEntry(static_cast<size_t>(hit.index));
+                if (hit.index >= 0) {
+                    finishTextExport(false);
+                    store->removeClipboardEntry(static_cast<size_t>(hit.index));
+                }
                 break;
             case HitKind::ClipboardClear:
+                finishTextExport(false);
                 store->clearClipboard();
                 scroll = 0.f;
                 break;
             case HitKind::NotesMoveToClipboard:
+                if (notesEdit) store->setNotes(readEditText(notesEdit));
+                finishTextExport(false);
                 if (store->moveNotesToClipboard()) {
+                    syncNotesEditorText();
                     scroll = 0.f;
                     setStatus(L"Moved Notes to Clipboard");
                 }
                 break;
+            case HitKind::NotesSaveToFile:
+                if (notesEdit) store->notes = readEditText(notesEdit);
+                pressedHit = {};
+                beginTextExport(TextExportSource::Notes, -1);
+                return 0;
             case HitKind::NotesCopy:
+                if (notesEdit) store->notes = readEditText(notesEdit);
                 copyToClipboard(store->notes);
                 setStatus(L"Notes copied to clipboard");
                 break;
             case HitKind::NotesClear:
+                finishTextExport(false);
                 store->clearNotes();
+                syncNotesEditorText();
                 scroll = 0.f;
                 setStatus(L"Notes cleared");
                 break;
+            case HitKind::TextExportConfirm:
+                pressedHit = {};
+                finishTextExport(true);
+                return 0;
+            case HitKind::TextExportCancel:
+                pressedHit = {};
+                finishTextExport(false);
+                return 0;
             case HitKind::PairsCaptureTop2: {
                 WindowPair pair;
                 if (captureTopWindowPair(pair)) {
@@ -1198,6 +1605,7 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 if (hit.index >= 0) store->cyclePairZone(static_cast<size_t>(hit.index), true);
                 break;
             case HitKind::None:
+                view.openDropdown = SettingsDropdown::None;
                 break;
             }
         }
@@ -1219,6 +1627,8 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
 
 void PanelWindow::destroy() {
     finishRename(false);
+    finishTextExport(false);
+    finishNotesEditor(true);
     finishClipboardView();
     finishHotkeyRecording(false);
     if (hwnd) {

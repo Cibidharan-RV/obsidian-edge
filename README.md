@@ -27,7 +27,8 @@ A lightweight native Windows (C++20 / Win32 / Direct2D / OLE Drag-and-Drop) edge
 - **Item Pinning**: Pin shelf items so they persist across restarts (stored safely in `%LOCALAPPDATA%\EdgeShelf\PinnedFiles\` and `pinned.json`).
 
 ### Clipboard Tab
-- **Full-Text Viewer**: Clicking a clipboard card opens a selectable full-text `EDIT` viewer instead of blindly overwriting the Windows clipboard.
+- **Full-Text Editable Viewer**: Clicking a clipboard card opens an editable `EDIT` viewer (supports `Ctrl+A`, text selection, live saving, and pinned entry persistence) instead of blindly overwriting the Windows clipboard.
+- **Export to Text File on Shelf**: Turn any snippet, selected snippets, or active viewer selection into a staged file on the **Shelf** with custom extensions (defaults to `text_doc.txt`, `text_doc_2.txt`, etc., automatically appends `.txt` when no extension is typed, or keeps any custom `.ext` such as `.json`, `.md`, or `.py`).
 - **Drag Out & Send to Notes**: Drag text/URLs out of clipboard cards or move entries directly between **Clipboard** and **Notes**.
 - **Adaptive Drop Routing**: Tracks `LastTextDropTab` so dragging text/URLs onto the shelf defaults to the tab you used last (`Clipboard` or `Notes`).
 - **Selection-Ordered Multi-Copy**: Selecting multiple clipboard entries preserves the exact selection order when copying/appending combined text.
@@ -35,8 +36,9 @@ A lightweight native Windows (C++20 / Win32 / Direct2D / OLE Drag-and-Drop) edge
 - **Item Pinning**: Pin important snippets in `pinned.json` so they are retained across sessions.
 
 ### Notes Tab
-- Persistent UTF-8 scratchpad saved to `%LOCALAPPDATA%\EdgeShelf\scratchpad.txt`.
-- Accepts dropped text/URLs and entries moved from the **Clipboard** tab.
+- **Editable Scratchpad**: Directly type, edit, and select text inside the persistent UTF-8 scratchpad saved to `%LOCALAPPDATA%\EdgeShelf\scratchpad.txt`.
+- **Save as File to Shelf**: Export notes directly to the **Shelf** as `.txt` or any custom file extension (`text_doc.txt` default numbering).
+- **Drag & Drop Support**: Accepts dropped text/URLs/paths directly onto the editor and moves entries seamlessly between **Notes** and **Clipboard**.
 
 ### Pairs Tab (Multi-Monitor Window Tiling)
 - **Capture & Save Window Pairs**: Capture active window pairs or select open windows to save reusable workspace pairs (`pairs.json`).
@@ -45,15 +47,12 @@ A lightweight native Windows (C++20 / Win32 / Direct2D / OLE Drag-and-Drop) edge
 - **Pin Pairs**: Pin favorite window pairs so they stay accessible.
 
 ### Settings & Personalization
-- **Dock Edge & Target Monitor**: Dock on the **Left** or **Right** edge of any connected monitor.
-- **Customizable Global Hotkey**: Record and register your preferred toggle shortcut via `RegisterHotKey`.
-- **Keep Screen Awake Modes**:
-  - **Display Power** — prevents Windows display sleep via `SetThreadExecutionState`.
-  - **+ Anti-Idle** — combines `SetThreadExecutionState` with subtle periodic `SendInput` activity every 45 seconds.
+- **Organized Settings Cards**: Cleanly grouped sections (**Behavior & Input**, **Position & Display**, **Appearance**) using Fluent-style toggle switches and dropdown menus with hover tooltips.
+- **Dock Edge & Target Monitor**: Dock on the **Left** or **Right** edge of **Primary**, any connected monitor, or **Follow Focus / Pointer** (automatically moves the edge sensor and panel to whichever monitor has the active focused window or cursor).
+- **Customizable Global Hotkey**: Record custom shortcuts or pick presets via `RegisterHotKey`.
+- **Keep Screen Awake Modes**: Toggle in the header or Settings between **Display Power** (`SetThreadExecutionState`) and **+ Anti-Idle** (`SendInput` every 45 seconds).
 - **System Copy Capture**: Toggle automatic background capture of copied text and files.
-- **Theme & Color Palette**:
-  - **Themes**: `System` (follows Windows light/dark theme), `Dark`, `Light`.
-  - **Palettes**: `System` (Windows accent), `Obsidian`, `Ocean`, `Emerald`, `Violet`, `Amber`, `Rose`.
+- **Theme & Color Palette**: Choose **Theme** (`System`, `Dark`, `Light`) and **Color Palette** (`System`, `Obsidian`, `Ocean`, `Emerald`, `Violet`, `Amber`, `Rose`).
 
 ---
 

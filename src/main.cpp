@@ -15,10 +15,17 @@ namespace {
 constexpr wchar_t controllerClass[] = L"EdgeShelf.Controller";
 constexpr UINT shortcutId = 1;
 constexpr UINT_PTR awakeTimerId = 2;
+constexpr UINT_PTR followTimerId = 3;
 constexpr UINT WM_DWM_COLOR_CHANGED = 0x0320;
+
+struct Application;
+Application* g_appInstance = nullptr;
 
 struct Application {
     HWND controller{};
+    HWINEVENTHOOK foregroundHook{};
+    HMONITOR lastCursorMonitor{};
+    HWND lastFocusHwnd{};
     DropStore store;
     PanelWindow panel;
     EdgeSensorWindow edge;
@@ -34,6 +41,60 @@ struct Application {
     RECT area{};
     std::wstring config;
 
+    bool isFollowMode() const {
+        return _wcsicmp(monitorPref.c_str(), L"FollowPointer") == 0;
+    }
+
+    static void CALLBACK foregroundEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,
+                                             LONG idChild, DWORD, DWORD) {
+        if (event != EVENT_SYSTEM_FOREGROUND || idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
+        if (g_appInstance) g_appInstance->updateFollowMonitorFromFocus(hwnd);
+    }
+
+    void syncFollowTracking() {
+        if (isFollowMode()) {
+            if (!foregroundHook) {
+                foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                    nullptr, foregroundEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+            }
+            POINT pt{};
+            GetCursorPos(&pt);
+            lastCursorMonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            lastFocusHwnd = GetForegroundWindow();
+            SetTimer(controller, followTimerId, 180, nullptr);
+        } else {
+            if (foregroundHook) {
+                UnhookWinEvent(foregroundHook);
+                foregroundHook = nullptr;
+            }
+            if (controller) KillTimer(controller, followTimerId);
+            lastCursorMonitor = nullptr;
+            lastFocusHwnd = nullptr;
+        }
+    }
+
+    void updateFollowMonitorFromFocus(HWND fg) {
+        if (!isFollowMode() || panel.isOpen()) return;
+        if (!isTrackableFocusWindow(fg, controller, panel.handle(), edge.sensorHandle(), edge.pillHandle())) return;
+        lastFocusHwnd = fg;
+        HMONITOR target = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if (target && target != currentMonitor()) layout(target);
+    }
+
+    void onFollowTimer() {
+        if (!isFollowMode() || panel.isOpen()) return;
+        POINT pt{};
+        GetCursorPos(&pt);
+        HMONITOR curMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if (curMon && curMon != lastCursorMonitor) {
+            lastCursorMonitor = curMon;
+            if (curMon != currentMonitor()) layout(curMon);
+            return;
+        }
+        const HWND fg = GetForegroundWindow();
+        if (fg && fg != lastFocusHwnd) updateFollowMonitorFromFocus(fg);
+    }
+
     void layout(HMONITOR monitor) {
         MONITORINFO mi{sizeof(mi), {}, {}, 0};
         if (!GetMonitorInfoW(monitor, &mi)) return;
@@ -48,12 +109,13 @@ struct Application {
         return MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
     }
 
-    void toggle(bool followPointer) {
+    void toggle(bool followActive) {
         if (!panel.isOpen()) {
-            if (followPointer && _wcsicmp(monitorPref.c_str(), L"FollowPointer") == 0) {
-                POINT cursor{};
-                GetCursorPos(&cursor);
-                layout(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST));
+            if (followActive && isFollowMode()) {
+                layout(resolveActiveFocusOrCursorMonitor(controller, panel.handle(),
+                    edge.sensorHandle(), edge.pillHandle()));
+            } else if (!followActive && isFollowMode()) {
+                layout(currentMonitor());
             } else {
                 layout(resolveMonitorChoice(monitorPref));
             }
@@ -171,7 +233,8 @@ struct Application {
     void captureClipboard() {
         if (!captureClipboardEnabled) return;
         const HWND clipOwner = GetClipboardOwner();
-        if (clipOwner && (clipOwner == panel.handle() || clipOwner == controller)) return;
+        if (clipOwner && (clipOwner == panel.handle() || clipOwner == controller ||
+                          IsChild(panel.handle(), clipOwner))) return;
 
         if (IsClipboardFormatAvailable(CF_HDROP)) {
             if (!OpenClipboard(controller)) return;
@@ -228,12 +291,16 @@ struct Application {
         if (!controller || !readSettings() || !panel.create(controller, store) || !edge.create(controller, store))
             return false;
         clipboardListening = AddClipboardFormatListener(controller) != FALSE;
+        g_appInstance = this;
         panel.setDefaultTextDropTab(lastTextDropTab);
         panel.syncDockSettings(left, monitorPref);
         panel.syncAppearance(themeMode, colorPalette, formatHotkeyString(hotkey));
         panel.syncCaptureClipboard(captureClipboardEnabled);
         panel.syncKeepAwake(keepAwake, awakeMode);
-        layout(resolveMonitorChoice(monitorPref));
+        layout(isFollowMode()
+            ? resolveActiveFocusOrCursorMonitor(controller, panel.handle(), edge.sensorHandle(), edge.pillHandle())
+            : resolveMonitorChoice(monitorPref));
+        syncFollowTracking();
         taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         if (!tray.create(controller)) return false;
         edge.show(true);
@@ -243,7 +310,10 @@ struct Application {
     void applyMonitorPref(std::wstring nextPref) {
         monitorPref = std::move(nextPref);
         panel.syncDockSettings(left, monitorPref);
-        layout(resolveMonitorChoice(monitorPref));
+        layout(isFollowMode()
+            ? resolveActiveFocusOrCursorMonitor(controller, panel.handle(), edge.sensorHandle(), edge.pillHandle())
+            : resolveMonitorChoice(monitorPref));
+        syncFollowTracking();
         saveSettings();
     }
 
@@ -363,6 +433,7 @@ struct Application {
             return 0;
         case WM_TIMER:
             if (p == awakeTimerId) app->pulseAntiIdle();
+            else if (p == followTimerId) app->onFollowTimer();
             return 0;
         case WM_CLIPBOARDUPDATE: app->captureClipboard(); return 0;
         case WM_HOTKEY: if (p == shortcutId) app->toggle(true); return 0;
@@ -391,6 +462,9 @@ struct Application {
     }
 
     ~Application() {
+        g_appInstance = nullptr;
+        if (foregroundHook) UnhookWinEvent(foregroundHook);
+        if (controller) KillTimer(controller, followTimerId);
         if (keepAwake) {
             if (controller) KillTimer(controller, awakeTimerId);
             SetThreadExecutionState(ES_CONTINUOUS);

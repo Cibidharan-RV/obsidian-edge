@@ -722,6 +722,11 @@ HRESULT RegisterPanelDropTarget(HWND panel, HWND controller, DropStore& store) {
     return target ? RegisterDragDrop(panel, target.Get()) : E_OUTOFMEMORY;
 }
 
+HRESULT RegisterPanelChildDropTarget(HWND child, HWND panel, HWND controller, DropStore& store) {
+    auto target = Microsoft::WRL::Make<DragHoverTarget>(panel, controller, store, true);
+    return target ? RegisterDragDrop(child, target.Get()) : E_OUTOFMEMORY;
+}
+
 HRESULT StartShelfDragOut(const std::vector<ShelfDragItem>& items, DWORD* outEffect) {
     auto data = buildShelfDataObject(items);
     if (!data) return E_FAIL;

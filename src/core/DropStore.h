@@ -73,9 +73,13 @@ public:
     std::vector<ClipboardEntry> clipboard;
 
     void setScratchpad(std::filesystem::path path);
+    bool setNotes(std::wstring text);
     bool appendNote(const std::wstring& text);
     bool clearNotes();
     bool moveNotesToClipboard();
+
+    std::wstring suggestTextFileName(const std::wstring& requestedName = L"") const;
+    std::filesystem::path saveTextToShelf(const std::wstring& text, const std::wstring& requestedName);
 
     void setPinnedPath(std::filesystem::path path);
 
@@ -105,6 +109,7 @@ public:
     bool cyclePairZone(size_t index, bool rightSide);
 
     void addClipboardText(std::wstring text);
+    bool updateClipboardEntry(size_t index, std::wstring text);
     bool removeClipboardEntry(size_t index);
     void clearClipboard();
     void toggleClipboardSelection(size_t index);

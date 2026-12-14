@@ -16,6 +16,24 @@
 
 enum class Tab { Shelf, Clipboard, Notes, Pairs };
 
+enum class SettingsDropdown {
+    None,
+    HotkeyPreset,
+    AwakeMode,
+    Edge,
+    Monitor,
+    Theme,
+    Palette
+};
+
+enum class TextExportSource {
+    None,
+    ClipboardSelected,
+    ClipboardItem,
+    ClipboardViewer,
+    Notes
+};
+
 enum class HitKind {
     None,
     Tab,
@@ -36,8 +54,15 @@ enum class HitKind {
     SettingsHotkeyRecord,
     SettingsHotkeyPreset,
     SettingsCaptureClipboard,
+    SettingsKeepAwakeToggle,
     SettingsAwakePower,
     SettingsAwakeAntiIdle,
+    SettingsDropdownEdge,
+    SettingsDropdownMonitor,
+    SettingsDropdownTheme,
+    SettingsDropdownPalette,
+    SettingsDropdownAwakeMode,
+    SettingsDropdownHotkeyPreset,
     ShelfCard,
     ShelfToggleSelect,
     ShelfPinItem,
@@ -52,6 +77,8 @@ enum class HitKind {
     ClipboardPinItem,
     ClipboardPinSelected,
     ClipboardMoveToNotes,
+    ClipboardSaveItemToFile,
+    ClipboardSaveSelectedToFile,
     ClipboardRemove,
     ClipboardCopySelected,
     ClipboardInvert,
@@ -59,10 +86,14 @@ enum class HitKind {
     ClipboardViewBack,
     ClipboardViewCopy,
     ClipboardViewToNotes,
+    ClipboardViewSaveToFile,
     ClipboardViewPin,
     NotesMoveToClipboard,
+    NotesSaveToFile,
     NotesCopy,
     NotesClear,
+    TextExportConfirm,
+    TextExportCancel,
     PairsCaptureTop2,
     PairsPickToggle,
     PairsPickLeftSlot,
@@ -115,6 +146,9 @@ struct PanelViewState {
     int renamingShelfIndex{-1};
     int viewingClipboardIndex{-1};
     bool dockOverlayOpen{};
+    SettingsDropdown openDropdown{SettingsDropdown::None};
+    TextExportSource textExportSource{TextExportSource::None};
+    int textExportIndex{-1};
     bool dockLeft{true};
     std::wstring monitorPref{L"Primary"};
     std::vector<MonitorChoice> monitors;
@@ -155,12 +189,24 @@ class Renderer {
     D2D1_RECT_F zipDropRect{};
     D2D1_RECT_F activeRenameRect{};
     D2D1_RECT_F clipboardViewerRect{};
+    D2D1_RECT_F notesEditorRect{};
+    D2D1_RECT_F textExportRect{};
+    D2D1_RECT_F settingsAnchorRect{};
     std::unordered_map<std::wstring, PreviewCacheItem> shelfPreviews;
     std::unordered_map<std::wstring, Ptr<ID2D1Bitmap>> appIcons;
 
     void label(const wchar_t* text, IDWriteTextFormat* font, D2D1_RECT_F box, UINT32 rgb);
     void button(D2D1_RECT_F box, const wchar_t* text, HitResult hit, const PanelViewState& view,
                 bool primaryStyle = false, bool enabled = true);
+    void iconButton(D2D1_RECT_F box, const wchar_t* glyph, HitResult hit, const PanelViewState& view,
+                    bool primaryStyle = false, bool enabled = true);
+    void iconTextButton(D2D1_RECT_F box, const wchar_t* glyph, const wchar_t* text, HitResult hit,
+                        const PanelViewState& view, bool primaryStyle = false, bool enabled = true);
+    void toggleSwitch(D2D1_RECT_F box, bool on, HitResult hit, const PanelViewState& view);
+    void dropdownBox(D2D1_RECT_F box, const wchar_t* text, HitResult hit, bool isOpen,
+                     const PanelViewState& view, UINT32 swatchColor = 0, bool showSwatch = false);
+    void paintTextExportBar(float w, float y, const PanelViewState& view);
+    void paintDropdownPopup(float w, float bodyTop, float bodyBottom, const PanelViewState& view);
     void checkbox(D2D1_RECT_F box, bool checked, bool hovered, HitKind kind, int index,
                   const ThemeColors& c, int orderNumber = 0);
     void pushZone(D2D1_RECT_F box, HitKind kind, int index = -1);
@@ -191,5 +237,7 @@ public:
     bool isOverZip(float x, float y) const;
     D2D1_RECT_F renameRect() const { return activeRenameRect; }
     D2D1_RECT_F clipViewRect() const { return clipboardViewerRect; }
+    D2D1_RECT_F notesRect() const { return notesEditorRect; }
+    D2D1_RECT_F exportNameRect() const { return textExportRect; }
     static int hit(float x, float y, float width);
 };

@@ -42,11 +42,30 @@ std::vector<MonitorChoice> enumerateMonitors() {
     return list;
 }
 
+bool isTrackableFocusWindow(HWND hwnd, HWND ignore1, HWND ignore2, HWND ignore3, HWND ignore4) {
+    if (!hwnd || hwnd == ignore1 || hwnd == ignore2 || hwnd == ignore3 || hwnd == ignore4) return false;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    wchar_t cls[64]{};
+    if (GetClassNameW(hwnd, cls, 64) > 0) {
+        if (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0) return false;
+    }
+    return true;
+}
+
+HMONITOR resolveActiveFocusOrCursorMonitor(HWND ignore1, HWND ignore2, HWND ignore3, HWND ignore4) {
+    const HWND fg = GetForegroundWindow();
+    if (isTrackableFocusWindow(fg, ignore1, ignore2, ignore3, ignore4)) {
+        HMONITOR hm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if (hm) return hm;
+    }
+    POINT pt{};
+    GetCursorPos(&pt);
+    return MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+}
+
 HMONITOR resolveMonitorChoice(const std::wstring& monitorPref) {
     if (_wcsicmp(monitorPref.c_str(), L"FollowPointer") == 0) {
-        POINT pt{};
-        GetCursorPos(&pt);
-        return MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        return resolveActiveFocusOrCursorMonitor();
     }
     if (!monitorPref.empty() && _wcsicmp(monitorPref.c_str(), L"Primary") != 0) {
         for (const auto& m : enumerateMonitors()) {

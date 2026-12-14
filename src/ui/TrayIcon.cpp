@@ -50,7 +50,7 @@ UINT TrayIcon::menu(bool open, bool left, bool hotkey, bool captureClipboard, bo
         const bool isFollow = _wcsicmp(monitorPref.c_str(), L"FollowPointer") == 0;
         const bool isPrimary = monitorPref.empty() || _wcsicmp(monitorPref.c_str(), L"Primary") == 0;
         AppendMenuW(monMenu, MF_STRING | (isPrimary ? MF_CHECKED : 0), MonitorPrimary, L"Primary monitor");
-        AppendMenuW(monMenu, MF_STRING | (isFollow ? MF_CHECKED : 0), MonitorFollow, L"Follow pointer");
+        AppendMenuW(monMenu, MF_STRING | (isFollow ? MF_CHECKED : 0), MonitorFollow, L"Follow focus / pointer");
         if (!monitors.empty()) AppendMenuW(monMenu, MF_SEPARATOR, 0, nullptr);
         for (size_t i = 0; i < monitors.size(); ++i) {
             const bool checked = !isFollow && !isPrimary &&

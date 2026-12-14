@@ -18,10 +18,16 @@ class PanelWindow {
     HWND ownerHwnd{};
     HWND renameEdit{};
     HWND clipViewEdit{};
+    HWND notesEdit{};
+    HWND textExportEdit{};
     HFONT renameFont{};
     HFONT clipViewFont{};
     HBRUSH editBgBrush{};
     WNDPROC prevEditProc{};
+    WNDPROC prevClipEditProc{};
+    WNDPROC prevNotesEditProc{};
+    WNDPROC prevExportEditProc{};
+    bool updatingNotesText{};
     RECT work{};
     UINT dpi{96};
     bool left{}, opened{}, tracking{}, draggingOut{}, draggingOutShelf{}, draggingOutClipboard{};
@@ -56,12 +62,22 @@ class PanelWindow {
     void finishClipboardView();
     void layoutClipboardViewer();
     std::wstring selectedViewerText() const;
+    void ensureNotesEditor();
+    void finishNotesEditor(bool flushToDisk);
+    void syncNotesEditorText();
+    void layoutNotesEditor();
+    void beginTextExport(TextExportSource src, int index = -1);
+    void finishTextExport(bool commit);
+    void layoutTextExportEdit();
+    std::wstring pendingExportText() const;
     void beginHotkeyRecording();
     void finishHotkeyRecording(bool cancelled = false);
     HitResult hitAt(LPARAM lp) const;
     LRESULT handle(UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK procedure(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK renameEditProcedure(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK multilineEditProcedure(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK exportEditProcedure(HWND, UINT, WPARAM, LPARAM);
 
 public:
     void dragHoverChanged(bool active, Tab destination);

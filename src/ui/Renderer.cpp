@@ -93,6 +93,49 @@ std::wstring headerHintText(const PanelViewState& view) {
             ? L"Screen Awake: ON (+ Anti-Idle) \u2014 click to turn off"
             : L"Screen Awake: ON (Display Power) \u2014 click to turn off")
         : L"Keep screen awake (prevent sleep/lock)";
+    default: break;
+    }
+    switch (view.contentHover.kind) {
+    case HitKind::ShelfPinSelected: return L"Pin or unpin selected Shelf items";
+    case HitKind::ShelfInvert: return L"Invert Shelf selection";
+    case HitKind::ShelfClear: return L"Clear unpinned Shelf items";
+    case HitKind::ShelfZip: return L"Drop files or zip selected Shelf items";
+    case HitKind::ShelfPinItem: return L"Pin or unpin item";
+    case HitKind::ShelfRename: return L"Rename destination filename (no disk copy)";
+    case HitKind::ShelfRemove: return L"Remove from Shelf";
+    case HitKind::ClipboardCopySelected: return L"Copy selected entries in numbered order";
+    case HitKind::ClipboardMoveToNotes: return L"Move selected entries to Notes";
+    case HitKind::ClipboardSaveSelectedToFile:
+    case HitKind::ClipboardSaveItemToFile:
+    case HitKind::ClipboardViewSaveToFile:
+    case HitKind::NotesSaveToFile: return L"Save as file on Shelf (.txt default or custom .ext)";
+    case HitKind::ClipboardPinSelected: return L"Pin or unpin selected Clipboard entries";
+    case HitKind::ClipboardInvert: return L"Invert Clipboard selection";
+    case HitKind::ClipboardClear: return L"Clear unpinned Clipboard entries";
+    case HitKind::ClipboardPinItem: return L"Pin or unpin snippet";
+    case HitKind::ClipboardRemove: return L"Remove snippet";
+    case HitKind::ClipboardViewBack: return L"Back to Clipboard list (edits kept)";
+    case HitKind::ClipboardViewCopy: return L"Copy selection (or full text) to clipboard";
+    case HitKind::ClipboardViewToNotes: return L"Send selection (or entry) to Notes";
+    case HitKind::ClipboardViewPin: return L"Pin or unpin this Clipboard entry";
+    case HitKind::NotesCopy: return L"Copy all Notes to clipboard";
+    case HitKind::NotesMoveToClipboard: return L"Move Notes into Clipboard";
+    case HitKind::NotesClear: return L"Clear all Notes";
+    case HitKind::TextExportConfirm: return L"Save text file to Shelf (Enter)";
+    case HitKind::TextExportCancel: return L"Cancel export (Esc)";
+    case HitKind::PairsCaptureTop2: return L"Save top 2 active windows as a pair";
+    case HitKind::PairsPickToggle: return L"Pick two open windows manually";
+    case HitKind::PairsPickCancel: return L"Close window picker";
+    case HitKind::PairsPinSelected: return L"Pin or unpin selected pairs";
+    case HitKind::PairsInvert: return L"Invert pair selection";
+    case HitKind::PairsClear: return L"Clear unpinned pairs";
+    case HitKind::PairsSwap: return L"Swap Left and Right window slots";
+    case HitKind::PairsPinItem: return L"Pin or unpin window pair";
+    case HitKind::PairsRemove: return L"Remove window pair";
+    case HitKind::PairsCardLeftMonitor:
+    case HitKind::PairsCardRightMonitor: return L"Cycle monitor target (Auto, M1, M2...)";
+    case HitKind::PairsCardLeftZone:
+    case HitKind::PairsCardRightZone: return L"Cycle window snap zone (Auto, Left, Right, Full)";
     default: return {};
     }
 }
@@ -198,6 +241,112 @@ void Renderer::button(D2D1_RECT_F box, const wchar_t* text, HitResult hit, const
     target->DrawRoundedRectangle(D2D1::RoundedRect(box, 5, 5), brush.Get(), 1.f);
     label(text, caption.Get(), box, fg);
     if (enabled) pushZone(box, hit.kind, hit.index);
+}
+
+void Renderer::iconButton(D2D1_RECT_F box, const wchar_t* glyph, HitResult hit, const PanelViewState& view,
+                          bool primaryStyle, bool enabled) {
+    const auto& c = view.colors;
+    const bool isHover = enabled && (view.contentHover == hit);
+    UINT32 bg = c.surface;
+    UINT32 borderCol = c.border;
+    UINT32 fg = enabled ? c.primary : c.secondary;
+    if (primaryStyle) {
+        bg = enabled ? (isHover ? c.accentHover : c.accent) : c.surface;
+        borderCol = enabled ? c.accent : c.border;
+        fg = enabled ? c.onAccent : c.secondary;
+    } else if (isHover) {
+        bg = c.hover;
+        borderCol = c.secondary;
+    }
+    brush->SetColor(D2D1::ColorF(bg));
+    target->FillRoundedRectangle(D2D1::RoundedRect(box, 5, 5), brush.Get());
+    brush->SetColor(D2D1::ColorF(borderCol));
+    target->DrawRoundedRectangle(D2D1::RoundedRect(box, 5, 5), brush.Get(), 1.f);
+    const float w = box.right - box.left;
+    IDWriteTextFormat* fmt = (w >= 34.f) ? icons.Get() : smallIcons.Get();
+    label(glyph, fmt, box, fg);
+    if (enabled) pushZone(box, hit.kind, hit.index);
+}
+
+void Renderer::iconTextButton(D2D1_RECT_F box, const wchar_t* glyph, const wchar_t* text, HitResult hit,
+                              const PanelViewState& view, bool primaryStyle, bool enabled) {
+    const auto& c = view.colors;
+    const bool isHover = enabled && (view.contentHover == hit);
+    UINT32 bg = c.surface;
+    UINT32 borderCol = c.border;
+    UINT32 fg = enabled ? c.primary : c.secondary;
+    if (primaryStyle) {
+        bg = enabled ? (isHover ? c.accentHover : c.accent) : c.surface;
+        borderCol = enabled ? c.accent : c.border;
+        fg = enabled ? c.onAccent : c.secondary;
+    } else if (isHover) {
+        bg = c.hover;
+        borderCol = c.secondary;
+    }
+    brush->SetColor(D2D1::ColorF(bg));
+    target->FillRoundedRectangle(D2D1::RoundedRect(box, 5, 5), brush.Get());
+    brush->SetColor(D2D1::ColorF(borderCol));
+    target->DrawRoundedRectangle(D2D1::RoundedRect(box, 5, 5), brush.Get(), 1.f);
+
+    const float padL = 8.f;
+    const float icoW = 16.f;
+    label(glyph, smallIcons.Get(), {box.left + padL, box.top, box.left + padL + icoW, box.bottom}, fg);
+    label(text, caption.Get(), {box.left + padL + icoW + 2.f, box.top, box.right - 6.f, box.bottom}, fg);
+    if (enabled) pushZone(box, hit.kind, hit.index);
+}
+
+void Renderer::toggleSwitch(D2D1_RECT_F box, bool on, HitResult hit, const PanelViewState& view) {
+    const auto& c = view.colors;
+    const bool hov = view.contentHover == hit;
+    const float trackW = 40.f;
+    const float trackH = 20.f;
+    const float left = box.right - trackW;
+    const float top = (box.top + box.bottom - trackH) * 0.5f;
+    const D2D1_RECT_F track{left, top, left + trackW, top + trackH};
+    const UINT32 trackBg = on ? (hov ? c.accentHover : c.accent) : (hov ? c.hover : c.surfaceAlt);
+    const UINT32 trackBorder = on ? c.accent : (hov ? c.primary : c.secondary);
+    brush->SetColor(D2D1::ColorF(trackBg));
+    target->FillRoundedRectangle(D2D1::RoundedRect(track, 10.f, 10.f), brush.Get());
+    brush->SetColor(D2D1::ColorF(trackBorder));
+    target->DrawRoundedRectangle(D2D1::RoundedRect(track, 10.f, 10.f), brush.Get(), 1.2f);
+    const float cx = on ? (track.right - 10.f) : (track.left + 10.f);
+    const float cy = (track.top + track.bottom) * 0.5f;
+    brush->SetColor(D2D1::ColorF(on ? c.onAccent : c.primary));
+    target->FillEllipse(D2D1::Ellipse({cx, cy}, 6.5f, 6.5f), brush.Get());
+    pushZone(track, hit.kind, hit.index);
+}
+
+void Renderer::dropdownBox(D2D1_RECT_F box, const wchar_t* text, HitResult hit, bool isOpen,
+                           const PanelViewState& view, UINT32 swatchColor, bool showSwatch) {
+    const auto& c = view.colors;
+    const bool hov = view.contentHover == hit;
+    brush->SetColor(D2D1::ColorF(isOpen ? c.selected : (hov ? c.hover : c.surfaceAlt)));
+    target->FillRoundedRectangle(D2D1::RoundedRect(box, 5, 5), brush.Get());
+    brush->SetColor(D2D1::ColorF(isOpen ? c.accent : (hov ? c.secondary : c.border)));
+    target->DrawRoundedRectangle(D2D1::RoundedRect(box, 5, 5), brush.Get(), isOpen ? 1.4f : 1.f);
+    float textLeft = box.left + 8.f;
+    if (showSwatch) {
+        brush->SetColor(D2D1::ColorF(swatchColor));
+        target->FillEllipse(D2D1::Ellipse({box.left + 13.f, (box.top + box.bottom) * 0.5f}, 4.5f, 4.5f), brush.Get());
+        textLeft = box.left + 23.f;
+    }
+    label(text, smallTrim.Get(), {textLeft, box.top, box.right - 22.f, box.bottom}, c.primary);
+    label(isOpen ? L"\uE70E" : L"\uE70D", smallIcons.Get(), {box.right - 22.f, box.top, box.right - 4.f, box.bottom},
+          isOpen ? c.accent : c.secondary);
+    pushZone(box, hit.kind, hit.index);
+}
+
+void Renderer::paintTextExportBar(float w, float y, const PanelViewState& view) {
+    const auto& c = view.colors;
+    const D2D1_RECT_F bar{10, y, w - 10, y + 32.f};
+    brush->SetColor(D2D1::ColorF(c.surface));
+    target->FillRoundedRectangle(D2D1::RoundedRect(bar, 6, 6), brush.Get());
+    brush->SetColor(D2D1::ColorF(c.accent));
+    target->DrawRoundedRectangle(D2D1::RoundedRect(bar, 6, 6), brush.Get(), 1.2f);
+    label(L"File", smallTrim.Get(), {18, y, 44, y + 32.f}, c.secondary);
+    textExportRect = {44, y + 4.f, w - 68.f, y + 28.f};
+    iconButton({w - 64.f, y + 4.f, w - 40.f, y + 28.f}, L"\uE73E", {HitKind::TextExportConfirm, -1}, view, true);
+    iconButton({w - 36.f, y + 4.f, w - 14.f, y + 28.f}, L"\uE711", {HitKind::TextExportCancel, -1}, view);
 }
 
 void Renderer::checkbox(D2D1_RECT_F box, bool checked, bool hovered, HitKind kind, int index,
@@ -421,155 +570,256 @@ bool Renderer::isOverZip(float x, float y) const {
            y >= zipDropRect.top && y <= zipDropRect.bottom;
 }
 
+void Renderer::paintDropdownPopup(float, float bodyTop, float bodyBottom, const PanelViewState& view) {
+    if (view.openDropdown == SettingsDropdown::None) return;
+    if (settingsAnchorRect.right <= settingsAnchorRect.left) return;
+    const auto& c = view.colors;
+
+    struct DropdownItem {
+        std::wstring text;
+        HitResult hit{};
+        bool active{};
+        bool showSwatch{};
+        UINT32 swatch{};
+    };
+    std::vector<DropdownItem> items;
+
+    switch (view.openDropdown) {
+    case SettingsDropdown::HotkeyPreset: {
+        static constexpr const wchar_t* presets[]{L"Win+Shift+E", L"Alt+Space", L"Ctrl+Alt+E"};
+        for (int i = 0; i < 3; ++i) {
+            items.push_back({presets[i], {HitKind::SettingsHotkeyPreset, i},
+                             _wcsicmp(view.hotkeyLabel.c_str(), presets[i]) == 0, false, 0});
+        }
+        break;
+    }
+    case SettingsDropdown::AwakeMode:
+        items.push_back({L"Display Power", {HitKind::SettingsAwakePower, -1},
+                         view.awakeMode == AwakeMode::Power, false, 0});
+        items.push_back({L"+ Anti-Idle", {HitKind::SettingsAwakeAntiIdle, -1},
+                         view.awakeMode == AwakeMode::AntiIdle, false, 0});
+        break;
+    case SettingsDropdown::Edge:
+        items.push_back({L"Left Edge", {HitKind::DockLeftEdge, -1}, view.dockLeft, false, 0});
+        items.push_back({L"Right Edge", {HitKind::DockRightEdge, -1}, !view.dockLeft, false, 0});
+        break;
+    case SettingsDropdown::Monitor: {
+        const bool isFollow = _wcsicmp(view.monitorPref.c_str(), L"FollowPointer") == 0;
+        const bool isPrimary = view.monitorPref.empty() || _wcsicmp(view.monitorPref.c_str(), L"Primary") == 0;
+        items.push_back({L"Primary Monitor", {HitKind::DockMonitorPrimary, -1}, isPrimary, false, 0});
+        items.push_back({L"Follow Focus / Pointer", {HitKind::DockMonitorFollow, -1}, isFollow, false, 0});
+        for (size_t i = 0; i < view.monitors.size(); ++i) {
+            const bool active = !isFollow && !isPrimary &&
+                _wcsicmp(view.monitorPref.c_str(), view.monitors[i].deviceName.c_str()) == 0;
+            items.push_back({view.monitors[i].label, {HitKind::DockMonitorSpecific, static_cast<int>(i)},
+                             active, false, 0});
+        }
+        break;
+    }
+    case SettingsDropdown::Theme:
+        items.push_back({L"System", {HitKind::SettingsThemeSystem, -1}, view.themeMode == ThemeMode::System, false, 0});
+        items.push_back({L"Dark", {HitKind::SettingsThemeDark, -1}, view.themeMode == ThemeMode::Dark, false, 0});
+        items.push_back({L"Light", {HitKind::SettingsThemeLight, -1}, view.themeMode == ThemeMode::Light, false, 0});
+        break;
+    case SettingsDropdown::Palette: {
+        static constexpr ColorPalette palettes[]{
+            ColorPalette::System, ColorPalette::Obsidian, ColorPalette::Ocean,
+            ColorPalette::Emerald, ColorPalette::Violet, ColorPalette::Amber, ColorPalette::Rose
+        };
+        for (int i = 0; i < 7; ++i) {
+            items.push_back({paletteDisplayName(palettes[i]), {HitKind::SettingsPalette, i},
+                             view.palette == palettes[i], true, paletteSwatchColor(palettes[i])});
+        }
+        break;
+    }
+    case SettingsDropdown::None:
+        return;
+    }
+    if (items.empty()) return;
+
+    const float itemH = 28.f;
+    const float padV = 4.f;
+    const float menuH = padV * 2.f + static_cast<float>(items.size()) * itemH;
+    const float menuLeft = std::max(10.f, settingsAnchorRect.left);
+    const float menuRight = settingsAnchorRect.right;
+    float menuTop = settingsAnchorRect.bottom + 3.f;
+    if (menuTop + menuH > bodyBottom && settingsAnchorRect.top - 3.f - menuH >= bodyTop) {
+        menuTop = settingsAnchorRect.top - 3.f - menuH;
+    } else if (menuTop + menuH > bodyBottom) {
+        menuTop = std::max(bodyTop, bodyBottom - menuH);
+    }
+    const D2D1_RECT_F menuRect{menuLeft, menuTop, menuRight, menuTop + menuH};
+
+    brush->SetColor(D2D1::ColorF(c.background));
+    target->FillRoundedRectangle(D2D1::RoundedRect({menuRect.left - 1, menuRect.top - 1, menuRect.right + 1, menuRect.bottom + 1}, 7, 7),
+                                 brush.Get());
+    brush->SetColor(D2D1::ColorF(c.surface));
+    target->FillRoundedRectangle(D2D1::RoundedRect(menuRect, 6, 6), brush.Get());
+    brush->SetColor(D2D1::ColorF(c.accent));
+    target->DrawRoundedRectangle(D2D1::RoundedRect(menuRect, 6, 6), brush.Get(), 1.25f);
+
+    float iy = menuTop + padV;
+    for (const auto& item : items) {
+        const D2D1_RECT_F row{menuLeft + 4.f, iy, menuRight - 4.f, iy + itemH};
+        const bool hov = view.contentHover == item.hit;
+        if (item.active || hov) {
+            brush->SetColor(D2D1::ColorF(hov ? c.hover : c.selected));
+            target->FillRoundedRectangle(D2D1::RoundedRect(row, 4, 4), brush.Get());
+        }
+        float txtL = row.left + 8.f;
+        if (item.showSwatch) {
+            brush->SetColor(D2D1::ColorF(item.swatch));
+            target->FillEllipse(D2D1::Ellipse({row.left + 13.f, (row.top + row.bottom) * 0.5f}, 4.5f, 4.5f), brush.Get());
+            txtL = row.left + 23.f;
+        }
+        label(item.text.c_str(), smallTrim.Get(), {txtL, row.top, row.right - 22.f, row.bottom},
+              item.active ? c.primary : (hov ? c.primary : c.secondary));
+        if (item.active) {
+            label(L"\uE73E", smallIcons.Get(), {row.right - 20.f, row.top, row.right - 4.f, row.bottom}, c.accent);
+        }
+        pushZone(row, item.hit.kind, item.hit.index);
+        iy += itemH;
+    }
+}
+
 void Renderer::paintDockOverlay(float w, float h, const PanelViewState& view, float& scroll, float& maximumScroll) {
     const auto& c = view.colors;
     label(L"Settings", leftTrim.Get(), {14, 46, w - 76, 70}, c.primary);
-    button({w - 70, 46, w - 10, 70}, L"Done", {HitKind::DockClose, -1}, view, true);
+    iconTextButton({w - 76, 46, w - 10, 70}, L"\uE73E", L"Done", {HitKind::DockClose, -1}, view, true);
 
     const float bodyTop = 76.f;
     const float bodyBottom = h - (headerHintText(view).empty() ? 8.f : 32.f);
     const float viewHeight = std::max(1.f, bodyBottom - bodyTop);
 
-    const size_t monitorCount = 2 + view.monitors.size();
-    const float contentHeight = 410.f + static_cast<float>(monitorCount) * 42.f;
-    maximumScroll = std::max(0.f, contentHeight - viewHeight);
+    // Exact deterministic card layout heights so scroll reaches the very bottom cleanly.
+    const float headerH = 24.f;
+    const float rowH = 36.f;
+    const float cardPad = 6.f;
+    const float gap = 10.f;
+    const float behaviorH = headerH + 4.f * rowH + cardPad;
+    const float positionH = headerH + 2.f * rowH + cardPad;
+    const float appearanceH = headerH + 2.f * rowH + cardPad;
+    const float totalHeight = behaviorH + gap + positionH + gap + appearanceH + 12.f;
+
+    maximumScroll = std::max(0.f, totalHeight - viewHeight);
     scroll = std::clamp(scroll, 0.f, maximumScroll);
 
     target->PushAxisAlignedClip({1, bodyTop - 2, w - 1, bodyBottom}, D2D1_ANTIALIAS_MODE_ALIASED);
     float y = bodyTop - scroll;
 
-    // 1. Toggle Shortcut
-    label(L"Toggle Shortcut", smallTrim.Get(), {14, y, w - 14, y + 18}, c.secondary);
-    y += 20.f;
-    const std::wstring hkText = view.recordingHotkey
-        ? L"Press key combo... (Esc cancels)"
-        : view.hotkeyLabel;
-    button({10, y, w - 10, y + 30}, hkText.c_str(), {HitKind::SettingsHotkeyRecord, -1}, view, view.recordingHotkey);
-    y += 35.f;
-    const float halfW = (w - 28.f) * 0.5f;
-    static constexpr const wchar_t* presets[]{L"Win+Shift+E", L"Alt+Space"};
-    button({10, y, 10 + halfW, y + 26}, presets[0], {HitKind::SettingsHotkeyPreset, 0}, view,
-           _wcsicmp(view.hotkeyLabel.c_str(), presets[0]) == 0);
-    button({18 + halfW, y, w - 10, y + 26}, presets[1], {HitKind::SettingsHotkeyPreset, 1}, view,
-           _wcsicmp(view.hotkeyLabel.c_str(), presets[1]) == 0);
-    y += 36.f;
-
-    // 1b. System Copy Capture
-    label(L"System Copy Capture", smallTrim.Get(), {14, y, w - 14, y + 18}, c.secondary);
-    y += 20.f;
-    button({10, y, w - 10, y + 28},
-           view.captureClipboard ? L"Auto-Capture System Copy: ON" : L"Auto-Capture System Copy: OFF",
-           {HitKind::SettingsCaptureClipboard, -1}, view, view.captureClipboard);
-    y += 38.f;
-
-    // 1c. Keep Screen Awake Mode
-    label(L"Keep Screen Awake Mode", smallTrim.Get(), {14, y, w - 14, y + 18}, c.secondary);
-    y += 20.f;
-    button({10, y, 10 + halfW, y + 28}, L"Display Power", {HitKind::SettingsAwakePower, -1}, view,
-           view.awakeMode == AwakeMode::Power);
-    button({18 + halfW, y, w - 10, y + 28}, L"+ Anti-Idle", {HitKind::SettingsAwakeAntiIdle, -1}, view,
-           view.awakeMode == AwakeMode::AntiIdle);
-    y += 38.f;
-
-    // 2. Theme Mode
-    label(L"Theme", smallTrim.Get(), {14, y, w - 14, y + 18}, c.secondary);
-    y += 20.f;
-    const float thirdW = (w - 32.f) / 3.f;
-    button({10, y, 10 + thirdW, y + 28}, L"System", {HitKind::SettingsThemeSystem, -1}, view,
-           view.themeMode == ThemeMode::System);
-    button({16 + thirdW, y, 16 + 2 * thirdW, y + 28}, L"Dark", {HitKind::SettingsThemeDark, -1}, view,
-           view.themeMode == ThemeMode::Dark);
-    button({22 + 2 * thirdW, y, w - 10, y + 28}, L"Light", {HitKind::SettingsThemeLight, -1}, view,
-           view.themeMode == ThemeMode::Light);
-    y += 38.f;
-
-    // 3. Color Palette
-    label(L"Color Palette", smallTrim.Get(), {14, y, w - 14, y + 18}, c.secondary);
-    y += 20.f;
-    static constexpr ColorPalette palettes[]{
-        ColorPalette::System, ColorPalette::Obsidian, ColorPalette::Ocean,
-        ColorPalette::Emerald, ColorPalette::Violet, ColorPalette::Amber, ColorPalette::Rose
+    auto drawCard = [&](const wchar_t* heading, float height) -> float {
+        const D2D1_RECT_F card{10, y, w - 10, y + height};
+        brush->SetColor(D2D1::ColorF(c.surface));
+        target->FillRoundedRectangle(D2D1::RoundedRect(card, 7, 7), brush.Get());
+        brush->SetColor(D2D1::ColorF(c.border));
+        target->DrawRoundedRectangle(D2D1::RoundedRect(card, 7, 7), brush.Get(), 1.f);
+        label(heading, badgeFont.Get(), {18, y + 4, w - 18, y + headerH}, c.accent);
+        const float rowStart = y + headerH;
+        y += height + gap;
+        return rowStart;
     };
-    // Row 1: System (full width pill with live system swatch)
+
+    const float ctrlLeft = std::max(126.f, w * 0.44f);
+    const float ctrlRight = w - 18.f;
+
+    // 1. Behavior & Input
     {
-        const D2D1_RECT_F sysRect{10, y, w - 10, y + 30};
-        const bool active = view.palette == ColorPalette::System;
-        const bool hov = view.contentHover.kind == HitKind::SettingsPalette && view.contentHover.index == 0;
-        brush->SetColor(D2D1::ColorF(active ? c.selected : (hov ? c.hover : c.surface)));
-        target->FillRoundedRectangle(D2D1::RoundedRect(sysRect, 5, 5), brush.Get());
-        brush->SetColor(D2D1::ColorF(active ? c.accent : c.border));
-        target->DrawRoundedRectangle(D2D1::RoundedRect(sysRect, 5, 5), brush.Get(), active ? 1.5f : 1.f);
-        brush->SetColor(D2D1::ColorF(paletteSwatchColor(ColorPalette::System)));
-        target->FillEllipse(D2D1::Ellipse({26, y + 15}, 6.f, 6.f), brush.Get());
-        label(L"Match System Accent", leftTrim.Get(), {40, y + 2, w - 38, y + 28}, c.primary);
-        if (active) label(L"\uE73E", smallIcons.Get(), {w - 34, y + 2, w - 14, y + 28}, c.accent);
-        pushZone(sysRect, HitKind::SettingsPalette, 0);
-        y += 35.f;
-    }
-    // Row 2: 6 color swatches
-    {
-        const float swW = (w - 20.f - 5.f * 5.f) / 6.f;
-        for (int i = 1; i <= 6; ++i) {
-            const float sx = 10.f + static_cast<float>(i - 1) * (swW + 5.f);
-            const D2D1_RECT_F box{sx, y, sx + swW, y + 28};
-            const bool active = view.palette == palettes[i];
-            const bool hov = view.contentHover.kind == HitKind::SettingsPalette && view.contentHover.index == i;
-            brush->SetColor(D2D1::ColorF(active ? c.selected : (hov ? c.hover : c.surface)));
-            target->FillRoundedRectangle(D2D1::RoundedRect(box, 5, 5), brush.Get());
-            brush->SetColor(D2D1::ColorF(active ? c.accent : c.border));
-            target->DrawRoundedRectangle(D2D1::RoundedRect(box, 5, 5), brush.Get(), active ? 1.6f : 1.f);
-            brush->SetColor(D2D1::ColorF(paletteSwatchColor(palettes[i])));
-            target->FillEllipse(D2D1::Ellipse({(box.left + box.right) * 0.5f, (box.top + box.bottom) * 0.5f}, 7.f, 7.f),
-                                brush.Get());
-            pushZone(box, HitKind::SettingsPalette, i);
+        float ry = drawCard(L"BEHAVIOR & INPUT", behaviorH);
+
+        // Toggle Shortcut
+        label(L"Toggle Shortcut", smallTrim.Get(), {18, ry, ctrlLeft - 6.f, ry + rowH}, c.primary);
+        const std::wstring hkText = view.recordingHotkey ? L"Press keys..." : view.hotkeyLabel;
+        button({ctrlLeft, ry + 4.f, ctrlRight - 28.f, ry + rowH - 4.f}, hkText.c_str(),
+               {HitKind::SettingsHotkeyRecord, -1}, view, view.recordingHotkey);
+        const D2D1_RECT_F presetBtn{ctrlRight - 24.f, ry + 4.f, ctrlRight, ry + rowH - 4.f};
+        iconButton(presetBtn, L"\uE70D", {HitKind::SettingsDropdownHotkeyPreset, -1}, view,
+                   view.openDropdown == SettingsDropdown::HotkeyPreset);
+        if (view.openDropdown == SettingsDropdown::HotkeyPreset) {
+            settingsAnchorRect = {ctrlLeft, presetBtn.top, ctrlRight, presetBtn.bottom};
         }
-        y += 38.f;
+        ry += rowH;
+
+        // System Copy Capture
+        label(L"Capture System Copy", smallTrim.Get(), {18, ry, ctrlLeft - 6.f, ry + rowH}, c.primary);
+        toggleSwitch({ctrlLeft, ry, ctrlRight, ry + rowH}, view.captureClipboard,
+                     {HitKind::SettingsCaptureClipboard, -1}, view);
+        ry += rowH;
+
+        // Keep Screen Awake
+        label(L"Keep Screen Awake", smallTrim.Get(), {18, ry, ctrlLeft - 6.f, ry + rowH}, c.primary);
+        toggleSwitch({ctrlLeft, ry, ctrlRight, ry + rowH}, view.keepAwake,
+                     {HitKind::SettingsKeepAwakeToggle, -1}, view);
+        ry += rowH;
+
+        // Awake Mode dropdown
+        label(L"Awake Method", smallTrim.Get(), {18, ry, ctrlLeft - 6.f, ry + rowH}, c.primary);
+        const D2D1_RECT_F awakeDrop{ctrlLeft, ry + 4.f, ctrlRight, ry + rowH - 4.f};
+        const wchar_t* awakeTxt = (view.awakeMode == AwakeMode::AntiIdle) ? L"+ Anti-Idle" : L"Display Power";
+        const bool awakeOpen = view.openDropdown == SettingsDropdown::AwakeMode;
+        dropdownBox(awakeDrop, awakeTxt, {HitKind::SettingsDropdownAwakeMode, -1}, awakeOpen, view);
+        if (awakeOpen) settingsAnchorRect = awakeDrop;
     }
 
-    // 4. Screen Edge
-    label(L"Screen Edge", smallTrim.Get(), {14, y, w - 14, y + 18}, c.secondary);
-    y += 20.f;
-    button({10, y, 10 + halfW, y + 28}, L"Left Edge", {HitKind::DockLeftEdge, -1}, view, view.dockLeft);
-    button({18 + halfW, y, w - 10, y + 28}, L"Right Edge", {HitKind::DockRightEdge, -1}, view, !view.dockLeft);
-    y += 38.f;
+    // 2. Position & Display
+    {
+        float ry = drawCard(L"POSITION & DISPLAY", positionH);
 
-    // 5. Monitor
-    label(L"Monitor", smallTrim.Get(), {14, y, w - 14, y + 18}, c.secondary);
-    y += 20.f;
-    const bool isFollow = _wcsicmp(view.monitorPref.c_str(), L"FollowPointer") == 0;
-    const bool isPrimary = view.monitorPref.empty() || _wcsicmp(view.monitorPref.c_str(), L"Primary") == 0;
-    for (size_t i = 0; i < monitorCount; ++i) {
-        HitResult rowHit{};
-        std::wstring text;
-        bool active = false;
-        if (i == 0) {
-            rowHit = {HitKind::DockMonitorPrimary, -1};
-            text = L"Primary Monitor (Main)";
-            active = isPrimary;
-        } else if (i == 1) {
-            rowHit = {HitKind::DockMonitorFollow, -1};
-            text = L"Follow Pointer";
-            active = isFollow;
-        } else {
-            const int mIdx = static_cast<int>(i - 2);
-            rowHit = {HitKind::DockMonitorSpecific, mIdx};
-            text = view.monitors[static_cast<size_t>(mIdx)].label;
-            active = !isFollow && !isPrimary &&
-                _wcsicmp(view.monitorPref.c_str(), view.monitors[static_cast<size_t>(mIdx)].deviceName.c_str()) == 0;
+        // Screen Edge dropdown
+        label(L"Dock Edge", smallTrim.Get(), {18, ry, ctrlLeft - 6.f, ry + rowH}, c.primary);
+        const D2D1_RECT_F edgeDrop{ctrlLeft, ry + 4.f, ctrlRight, ry + rowH - 4.f};
+        const bool edgeOpen = view.openDropdown == SettingsDropdown::Edge;
+        dropdownBox(edgeDrop, view.dockLeft ? L"Left Edge" : L"Right Edge",
+                    {HitKind::SettingsDropdownEdge, -1}, edgeOpen, view);
+        if (edgeOpen) settingsAnchorRect = edgeDrop;
+        ry += rowH;
+
+        // Monitor dropdown
+        label(L"Target Monitor", smallTrim.Get(), {18, ry, ctrlLeft - 6.f, ry + rowH}, c.primary);
+        std::wstring monTxt = L"Primary Monitor";
+        if (_wcsicmp(view.monitorPref.c_str(), L"FollowPointer") == 0) {
+            monTxt = L"Follow Focus / Pointer";
+        } else if (!view.monitorPref.empty() && _wcsicmp(view.monitorPref.c_str(), L"Primary") != 0) {
+            for (const auto& m : view.monitors) {
+                if (_wcsicmp(view.monitorPref.c_str(), m.deviceName.c_str()) == 0) {
+                    monTxt = m.label;
+                    break;
+                }
+            }
         }
-        const D2D1_RECT_F rowRect{10, y, w - 10, y + 36.f};
-        const bool hov = view.contentHover == rowHit;
-        brush->SetColor(D2D1::ColorF(active ? c.selected : (hov ? c.hover : c.surface)));
-        target->FillRoundedRectangle(D2D1::RoundedRect(rowRect, 6, 6), brush.Get());
-        brush->SetColor(D2D1::ColorF(active ? c.accent : c.border));
-        target->DrawRoundedRectangle(D2D1::RoundedRect(rowRect, 6, 6), brush.Get(), active ? 1.5f : 1.f);
-        label(text.c_str(), leftTrim.Get(), {20, y + 3, w - 42, y + 33}, active ? c.primary : c.secondary);
-        if (active) label(L"\uE73E", smallIcons.Get(), {w - 36, y + 3, w - 14, y + 33}, c.accent);
-        pushZone(rowRect, rowHit.kind, rowHit.index);
-        y += 42.f;
+        const D2D1_RECT_F monDrop{ctrlLeft, ry + 4.f, ctrlRight, ry + rowH - 4.f};
+        const bool monOpen = view.openDropdown == SettingsDropdown::Monitor;
+        dropdownBox(monDrop, monTxt.c_str(), {HitKind::SettingsDropdownMonitor, -1}, monOpen, view);
+        if (monOpen) settingsAnchorRect = monDrop;
+    }
+
+    // 3. Appearance
+    {
+        float ry = drawCard(L"APPEARANCE", appearanceH);
+
+        // Theme dropdown
+        label(L"Theme", smallTrim.Get(), {18, ry, ctrlLeft - 6.f, ry + rowH}, c.primary);
+        const wchar_t* themeTxt = L"Dark";
+        if (view.themeMode == ThemeMode::System) themeTxt = L"System";
+        else if (view.themeMode == ThemeMode::Light) themeTxt = L"Light";
+        const D2D1_RECT_F themeDrop{ctrlLeft, ry + 4.f, ctrlRight, ry + rowH - 4.f};
+        const bool themeOpen = view.openDropdown == SettingsDropdown::Theme;
+        dropdownBox(themeDrop, themeTxt, {HitKind::SettingsDropdownTheme, -1}, themeOpen, view);
+        if (themeOpen) settingsAnchorRect = themeDrop;
+        ry += rowH;
+
+        // Palette dropdown
+        label(L"Color Palette", smallTrim.Get(), {18, ry, ctrlLeft - 6.f, ry + rowH}, c.primary);
+        const D2D1_RECT_F palDrop{ctrlLeft, ry + 4.f, ctrlRight, ry + rowH - 4.f};
+        const bool palOpen = view.openDropdown == SettingsDropdown::Palette;
+        dropdownBox(palDrop, paletteDisplayName(view.palette), {HitKind::SettingsDropdownPalette, -1},
+                    palOpen, view, paletteSwatchColor(view.palette), true);
+        if (palOpen) settingsAnchorRect = palDrop;
     }
 
     target->PopAxisAlignedClip();
+
+    // Render any open dropdown floating popup above scrolled cards cleanly.
+    paintDropdownPopup(w, bodyTop, bodyBottom, view);
 }
 
 void Renderer::paintShelf(float w, float h, const DropStore& store, const PanelViewState& view,
@@ -593,11 +843,13 @@ void Renderer::paintShelf(float w, float h, const DropStore& store, const PanelV
     if (view.dragOverZip) {
         swprintf_s(zipLabel, L"Drop files to create .zip");
     } else if (selCount > 0) {
-        swprintf_s(zipLabel, L"Zip Selected (%zu) to Shelf", selCount);
+        swprintf_s(zipLabel, L"Zip (%zu) to Shelf", selCount);
     } else {
-        swprintf_s(zipLabel, L"Drop files here to Zip");
+        swprintf_s(zipLabel, L"Drop files to Zip");
     }
-    label(zipLabel, caption.Get(), zipRect, (zipPrimary && !view.dragOverZip) ? c.onAccent : c.primary);
+    const UINT32 zipFg = (zipPrimary && !view.dragOverZip) ? c.onAccent : c.primary;
+    label(L"\uE7B8", icons.Get(), {zipRect.left + 14, zipRect.top, zipRect.left + 40, zipRect.bottom}, zipFg);
+    label(zipLabel, caption.Get(), {zipRect.left + 28, zipRect.top, zipRect.right - 10, zipRect.bottom}, zipFg);
     pushZone(zipRect, HitKind::ShelfZip, -1);
 
     if (store.shelf.empty()) {
@@ -614,12 +866,12 @@ void Renderer::paintShelf(float w, float h, const DropStore& store, const PanelV
         swprintf_s(countBuf, L"%zu %s", store.shelf.size(),
                    store.shelf.size() == 1 ? L"item" : L"items");
     }
-    label(countBuf, smallTrim.Get(), {12, 46, 116, 70}, selCount > 0 ? c.primary : c.secondary);
+    label(countBuf, smallTrim.Get(), {12, 46, w - 108, 70}, selCount > 0 ? c.primary : c.secondary);
     const bool allSelPinned = store.allSelectedShelfPinned();
-    button({120, 46, 174, 70}, allSelPinned ? L"Unpin" : L"Pin",
-           {HitKind::ShelfPinSelected, -1}, view, allSelPinned, selCount > 0);
-    button({180, 46, 240, 70}, L"Invert", {HitKind::ShelfInvert, -1}, view);
-    button({246, 46, w - 10, 70}, L"Clear", {HitKind::ShelfClear, -1}, view);
+    iconButton({w - 104, 46, w - 76, 70}, allSelPinned ? L"\uE77A" : L"\uE718",
+               {HitKind::ShelfPinSelected, -1}, view, allSelPinned, selCount > 0);
+    iconButton({w - 71, 46, w - 43, 70}, L"\uE762", {HitKind::ShelfInvert, -1}, view);
+    iconButton({w - 38, 46, w - 10, 70}, L"\uE74D", {HitKind::ShelfClear, -1}, view);
 
     struct LayoutCard {
         float y;
@@ -752,18 +1004,25 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
                               float& scroll, float& maximumScroll) {
     const auto& c = view.colors;
 
-    // Full-Text Viewer Mode
+    // Full-Text Editable Viewer Mode
     if (view.viewingClipboardIndex >= 0 &&
         static_cast<size_t>(view.viewingClipboardIndex) < store.clipboard.size()) {
         const auto& entry = store.clipboard[static_cast<size_t>(view.viewingClipboardIndex)];
-        button({10, 46, 68, 70}, L"\u2190 Back", {HitKind::ClipboardViewBack, -1}, view);
-        button({74, 46, 134, 70}, L"Copy", {HitKind::ClipboardViewCopy, -1}, view, true);
-        button({140, 46, 224, 70}, L"\u2192 Notes", {HitKind::ClipboardViewToNotes, -1}, view);
-        button({230, 46, w - 10, 70}, entry.pinned ? L"Unpin" : L"Pin",
-               {HitKind::ClipboardViewPin, -1}, view, entry.pinned);
+        iconButton({10, 46, 38, 70}, L"\uE72B", {HitKind::ClipboardViewBack, -1}, view);
+        label(L"Edit Snippet", smallTrim.Get(), {44, 46, w - 144, 70}, c.secondary);
+        iconButton({w - 140, 46, w - 112, 70}, L"\uE8C8", {HitKind::ClipboardViewCopy, -1}, view, true);
+        iconButton({w - 107, 46, w - 79, 70}, L"\uE70B", {HitKind::ClipboardViewToNotes, -1}, view);
+        iconButton({w - 74, 46, w - 46, 70}, L"\uE74E", {HitKind::ClipboardViewSaveToFile, -1}, view);
+        iconButton({w - 41, 46, w - 10, 70}, entry.pinned ? L"\uE77A" : L"\uE718",
+                   {HitKind::ClipboardViewPin, -1}, view, entry.pinned);
 
+        float boxTop = 78.f;
+        if (view.textExportSource == TextExportSource::ClipboardViewer) {
+            paintTextExportBar(w, 76.f, view);
+            boxTop = 114.f;
+        }
         const float boxBottom = h - (headerHintText(view).empty() ? 10.f : 34.f);
-        const D2D1_RECT_F box{10, 78, w - 10, boxBottom};
+        const D2D1_RECT_F box{10, boxTop, w - 10, std::max(boxTop + 30.f, boxBottom)};
         clipboardViewerRect = {box.left + 4, box.top + 4, box.right - 4, box.bottom - 4};
 
         brush->SetColor(D2D1::ColorF(c.surfaceAlt));
@@ -775,7 +1034,7 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
 
     if (store.clipboard.empty()) {
         label(L"Clipboard", title.Get(), {8, h / 2 - 40, w - 8, h / 2 - 6}, c.primary);
-        label(L"Copy or drop text here\nClick entry to view/select, check in order to combine", caption.Get(),
+        label(L"Copy or drop text here\nClick entry to edit, check in order to combine", caption.Get(),
               {16, h / 2 - 2, w - 16, h / 2 + 42}, c.secondary);
         return;
     }
@@ -785,23 +1044,29 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
     wchar_t countBuf[64]{};
     if (selCount > 0) {
         swprintf_s(countBuf, L"%zu/%zu", selCount, store.clipboard.size());
-        label(countBuf, smallTrim.Get(), {12, 46, 66, 70}, c.primary);
-        button({68, 46, 118, 70}, L"Copy", {HitKind::ClipboardCopySelected, -1}, view, true);
-        button({122, 46, 184, 70}, L"\u2192Notes", {HitKind::ClipboardMoveToNotes, -1}, view);
-        button({188, 46, 232, 70}, allSelPinned ? L"Unp" : L"Pin",
-               {HitKind::ClipboardPinSelected, -1}, view, allSelPinned);
-        button({236, 46, 272, 70}, L"Inv", {HitKind::ClipboardInvert, -1}, view);
-        button({276, 46, w - 10, 70}, L"Clr", {HitKind::ClipboardClear, -1}, view);
+        label(countBuf, smallTrim.Get(), {12, 46, w - 202, 70}, c.primary);
+        iconButton({w - 200, 46, w - 172, 70}, L"\uE8C8", {HitKind::ClipboardCopySelected, -1}, view, true);
+        iconButton({w - 168, 46, w - 140, 70}, L"\uE70B", {HitKind::ClipboardMoveToNotes, -1}, view);
+        iconButton({w - 136, 46, w - 108, 70}, L"\uE74E", {HitKind::ClipboardSaveSelectedToFile, -1}, view);
+        iconButton({w - 104, 46, w - 76, 70}, allSelPinned ? L"\uE77A" : L"\uE718",
+                   {HitKind::ClipboardPinSelected, -1}, view, allSelPinned);
+        iconButton({w - 72, 46, w - 44, 70}, L"\uE762", {HitKind::ClipboardInvert, -1}, view);
+        iconButton({w - 40, 46, w - 10, 70}, L"\uE74D", {HitKind::ClipboardClear, -1}, view);
     } else {
         swprintf_s(countBuf, L"%zu %s", store.clipboard.size(),
                    store.clipboard.size() == 1 ? L"entry" : L"entries");
-        label(countBuf, smallTrim.Get(), {12, 46, 116, 70}, c.secondary);
-        button({120, 46, 174, 70}, L"Pin", {HitKind::ClipboardPinSelected, -1}, view, false, false);
-        button({180, 46, 240, 70}, L"Invert", {HitKind::ClipboardInvert, -1}, view);
-        button({246, 46, w - 10, 70}, L"Clear", {HitKind::ClipboardClear, -1}, view);
+        label(countBuf, smallTrim.Get(), {12, 46, w - 108, 70}, c.secondary);
+        iconButton({w - 104, 46, w - 76, 70}, L"\uE718", {HitKind::ClipboardPinSelected, -1}, view, false, false);
+        iconButton({w - 71, 46, w - 43, 70}, L"\uE762", {HitKind::ClipboardInvert, -1}, view);
+        iconButton({w - 38, 46, w - 10, 70}, L"\uE74D", {HitKind::ClipboardClear, -1}, view);
     }
 
-    const float listTop = 76.f;
+    float listTop = 76.f;
+    if (view.textExportSource == TextExportSource::ClipboardSelected ||
+        view.textExportSource == TextExportSource::ClipboardItem) {
+        paintTextExportBar(w, 76.f, view);
+        listTop = 114.f;
+    }
     const float listBottom = h - (headerHintText(view).empty() ? 8.f : 32.f);
     const float viewHeight = std::max(1.f, listBottom - listTop);
     const float stride = 54.f;
@@ -818,6 +1083,7 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
         const bool cardHovered = (view.contentHover.kind == HitKind::ClipboardItem ||
                                   view.contentHover.kind == HitKind::ClipboardToggleSelect ||
                                   view.contentHover.kind == HitKind::ClipboardPinItem ||
+                                  view.contentHover.kind == HitKind::ClipboardSaveItemToFile ||
                                   view.contentHover.kind == HitKind::ClipboardRemove) &&
                                  view.contentHover.index == idx;
         const D2D1_RECT_F cardRect{10, y, w - 10, y + 48.f};
@@ -833,16 +1099,20 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
         checkbox(chkRect, entry.selected, chkHov, HitKind::ClipboardToggleSelect, idx, c, rank);
 
         const std::wstring preview = singleLineSnippet(entry.text);
-        label(preview.c_str(), leftTrim.Get(), {44, y + 6, w - 64, y + 28}, c.primary);
+        label(preview.c_str(), leftTrim.Get(), {44, y + 6, w - 90, y + 28}, c.primary);
         wchar_t meta[48]{};
         swprintf_s(meta, entry.pinned ? L"Pinned  \u2022  %zu chars" : L"%zu chars", entry.text.size());
-        label(meta, smallTrim.Get(), {44, y + 26, w - 64, y + 44}, c.secondary);
+        label(meta, smallTrim.Get(), {44, y + 26, w - 90, y + 44}, c.secondary);
 
         const D2D1_RECT_F pinRect = entry.pinned
             ? D2D1_RECT_F{w - 34, y + 14, w - 14, y + 34}
+            : D2D1_RECT_F{w - 82, y + 14, w - 62, y + 34};
+        const D2D1_RECT_F saveRect = entry.pinned
+            ? D2D1_RECT_F{w - 58, y + 14, w - 38, y + 34}
             : D2D1_RECT_F{w - 58, y + 14, w - 38, y + 34};
         const D2D1_RECT_F remRect{w - 34, y + 14, w - 14, y + 34};
         const bool pinHover = view.contentHover.kind == HitKind::ClipboardPinItem && view.contentHover.index == idx;
+        const bool saveHover = view.contentHover.kind == HitKind::ClipboardSaveItemToFile && view.contentHover.index == idx;
         const bool remHover = view.contentHover.kind == HitKind::ClipboardRemove && view.contentHover.index == idx;
 
         if (entry.pinned || cardHovered || pinHover) {
@@ -851,6 +1121,13 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
             label(L"\uE718", smallIcons.Get(), pinRect, entry.pinned ? c.onAccent : (pinHover ? c.primary : c.secondary));
         }
         pushZone(pinRect, HitKind::ClipboardPinItem, idx);
+
+        if (cardHovered || saveHover) {
+            brush->SetColor(D2D1::ColorF(saveHover ? c.hover : c.surfaceAlt));
+            target->FillRoundedRectangle(D2D1::RoundedRect(saveRect, 4, 4), brush.Get());
+            label(L"\uE74E", smallIcons.Get(), saveRect, saveHover ? c.primary : c.secondary);
+        }
+        pushZone(saveRect, HitKind::ClipboardSaveItemToFile, idx);
 
         if (!entry.pinned) {
             if (cardHovered || remHover) {
@@ -865,47 +1142,40 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
 }
 
 void Renderer::paintNotes(float w, float h, const DropStore& store, const PanelViewState& view,
-                          float& scroll, float& maximumScroll) {
+                          float&, float& maximumScroll) {
     const auto& c = view.colors;
-    if (store.notes.empty()) {
-        label(L"Notes", title.Get(), {8, h / 2 - 40, w - 8, h / 2 - 6}, c.primary);
-        label(L"Drop text, links, or files here to append", caption.Get(),
-              {16, h / 2 - 2, w - 16, h / 2 + 28}, c.secondary);
-        return;
+    const bool hasText = !store.notes.empty();
+    label(L"Scratchpad", smallTrim.Get(), {12, 46, w - 144, 70}, c.secondary);
+    iconButton({w - 140, 46, w - 112, 70}, L"\uE77F", {HitKind::NotesMoveToClipboard, -1}, view, false, hasText);
+    iconButton({w - 107, 46, w - 79, 70}, L"\uE74E", {HitKind::NotesSaveToFile, -1}, view, false, hasText);
+    iconButton({w - 74, 46, w - 46, 70}, L"\uE8C8", {HitKind::NotesCopy, -1}, view, false, hasText);
+    iconButton({w - 41, 46, w - 10, 70}, L"\uE74D", {HitKind::NotesClear, -1}, view, false, hasText);
+
+    float boxTop = 78.f;
+    if (view.textExportSource == TextExportSource::Notes) {
+        paintTextExportBar(w, 76.f, view);
+        boxTop = 114.f;
     }
+    const float boxBottom = h - (headerHintText(view).empty() ? 10.f : 34.f);
+    const D2D1_RECT_F box{10, boxTop, w - 10, std::max(boxTop + 30.f, boxBottom)};
+    notesEditorRect = {box.left + 4, box.top + 4, box.right - 4, box.bottom - 4};
+    maximumScroll = 0.f;
 
-    label(L"Scratchpad", smallTrim.Get(), {12, 46, 114, 70}, c.secondary);
-    button({116, 46, 184, 70}, L"\u2192 Clip", {HitKind::NotesMoveToClipboard, -1}, view);
-    button({190, 46, 246, 70}, L"Copy", {HitKind::NotesCopy, -1}, view);
-    button({252, 46, w - 10, 70}, L"Clear", {HitKind::NotesClear, -1}, view);
-
-    const float textTop = 78.f;
-    const float textBottom = h - (headerHintText(view).empty() ? 8.f : 32.f);
-    const float viewHeight = std::max(1.f, textBottom - textTop);
-
-    Ptr<IDWriteTextLayout> layout;
-    if (SUCCEEDED(write->CreateTextLayout(store.notes.data(), static_cast<UINT32>(store.notes.size()),
-            body.Get(), std::max(1.f, w - 32.f), 10000000.f, &layout))) {
-        DWRITE_TEXT_METRICS metrics{};
-        layout->GetMetrics(&metrics);
-        maximumScroll = std::max(0.f, metrics.height - viewHeight);
-        scroll = std::clamp(scroll, 0.f, maximumScroll);
-        target->PushAxisAlignedClip({8, textTop, w - 8, textBottom}, D2D1_ANTIALIAS_MODE_ALIASED);
-        brush->SetColor(D2D1::ColorF(c.primary));
-        target->DrawTextLayout({16, textTop - scroll}, layout.Get(), brush.Get());
-        target->PopAxisAlignedClip();
-    }
+    brush->SetColor(D2D1::ColorF(c.surfaceAlt));
+    target->FillRoundedRectangle(D2D1::RoundedRect(box, 6, 6), brush.Get());
+    brush->SetColor(D2D1::ColorF(c.border));
+    target->DrawRoundedRectangle(D2D1::RoundedRect(box, 6, 6), brush.Get(), 1.f);
 }
 
 void Renderer::paintPairs(float w, float h, const DropStore& store, const PanelViewState& view,
                           float& scroll, float& maximumScroll) {
     const auto& c = view.colors;
     const float halfW = (w - 28.f) * 0.5f;
-    button({10, 46, 10 + halfW, 74}, L"Capture Top 2", {HitKind::PairsCaptureTop2, -1}, view, true);
+    iconTextButton({10, 46, 10 + halfW, 74}, L"\uE7F4", L"Top 2", {HitKind::PairsCaptureTop2, -1}, view, true);
     if (view.picker.active) {
-        button({18 + halfW, 46, w - 10, 74}, L"Cancel Picker", {HitKind::PairsPickCancel, -1}, view);
+        iconTextButton({18 + halfW, 46, w - 10, 74}, L"\uE711", L"Cancel", {HitKind::PairsPickCancel, -1}, view);
     } else {
-        button({18 + halfW, 46, w - 10, 74}, L"+ Pick Pair", {HitKind::PairsPickToggle, -1}, view);
+        iconTextButton({18 + halfW, 46, w - 10, 74}, L"\uE710", L"Pick Pair", {HitKind::PairsPickToggle, -1}, view);
     }
 
     const float listBottom = h - (headerHintText(view).empty() ? 8.f : 32.f);
@@ -972,7 +1242,7 @@ void Renderer::paintPairs(float w, float h, const DropStore& store, const PanelV
                  HitKind::PairsPickRightSlot, HitKind::PairsPickRightMonitor, HitKind::PairsPickRightZone);
 
         const bool canSave = view.picker.hasLeft && view.picker.hasRight;
-        button({10, 156, w - 10, 184}, L"Save Pair", {HitKind::PairsPickSave, -1}, view, true, canSave);
+        iconTextButton({10, 156, w - 10, 184}, L"\uE74E", L"Save Pair", {HitKind::PairsPickSave, -1}, view, true, canSave);
 
         label(L"Open Windows", smallTrim.Get(), {12, 188, w - 12, 206}, c.secondary);
 
@@ -1030,11 +1300,11 @@ void Renderer::paintPairs(float w, float h, const DropStore& store, const PanelV
     } else {
         swprintf_s(countBuf, L"%zu %s", store.pairs.size(), store.pairs.size() == 1 ? L"pair" : L"pairs");
     }
-    label(countBuf, smallTrim.Get(), {12, 80, 116, 104}, selCount > 0 ? c.primary : c.secondary);
-    button({120, 80, 174, 104}, allSelPinned ? L"Unpin" : L"Pin",
-           {HitKind::PairsPinSelected, -1}, view, allSelPinned, selCount > 0);
-    button({180, 80, 240, 104}, L"Invert", {HitKind::PairsInvert, -1}, view);
-    button({246, 80, w - 10, 104}, L"Clear", {HitKind::PairsClear, -1}, view);
+    label(countBuf, smallTrim.Get(), {12, 80, w - 108, 104}, selCount > 0 ? c.primary : c.secondary);
+    iconButton({w - 104, 80, w - 76, 104}, allSelPinned ? L"\uE77A" : L"\uE718",
+               {HitKind::PairsPinSelected, -1}, view, allSelPinned, selCount > 0);
+    iconButton({w - 71, 80, w - 43, 104}, L"\uE762", {HitKind::PairsInvert, -1}, view);
+    iconButton({w - 38, 80, w - 10, 104}, L"\uE74D", {HitKind::PairsClear, -1}, view);
 
     const auto live = enumerateOpenWindows();
     const float listTop = 110.f;
@@ -1163,6 +1433,9 @@ void Renderer::paint(HWND hwnd, UINT dpi, const PanelViewState& view, const Drop
     zipDropRect = {};
     activeRenameRect = {};
     clipboardViewerRect = {};
+    notesEditorRect = {};
+    textExportRect = {};
+    settingsAnchorRect = {};
     target->SetDpi(static_cast<float>(dpi), static_cast<float>(dpi));
     const auto [w, h] = target->GetSize();
     target->BeginDraw();

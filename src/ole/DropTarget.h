@@ -24,6 +24,7 @@ struct ShelfDragItem {
 // Registration keeps the target alive until RevokeDragDrop.
 HRESULT RegisterDragHoverTarget(HWND window, HWND controller, DropStore& store);
 HRESULT RegisterPanelDropTarget(HWND panel, HWND controller, DropStore& store);
+HRESULT RegisterPanelChildDropTarget(HWND child, HWND panel, HWND controller, DropStore& store);
 HRESULT StartFileDragOut(const std::filesystem::path& path, DWORD* outEffect = nullptr);
 HRESULT StartShelfDragOut(const std::vector<ShelfDragItem>& items, DWORD* outEffect = nullptr);
 HRESULT StartTextDragOut(const std::wstring& text, DWORD* outEffect = nullptr);
