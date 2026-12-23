@@ -87,6 +87,20 @@ WindowZone parseZoneStr(const std::wstring& s) {
     return WindowZone::Auto;
 }
 
+const wchar_t* originToStr(ItemOrigin o) {
+    switch (o) {
+    case ItemOrigin::SystemCopy: return L"auto";
+    case ItemOrigin::Generated: return L"generated";
+    case ItemOrigin::ManualDrop: default: return L"manual";
+    }
+}
+
+ItemOrigin parseOriginStr(const std::wstring& s) {
+    if (_wcsicmp(s.c_str(), L"auto") == 0) return ItemOrigin::SystemCopy;
+    if (_wcsicmp(s.c_str(), L"generated") == 0) return ItemOrigin::Generated;
+    return ItemOrigin::ManualDrop;
+}
+
 struct JsonParser {
     const std::string& src;
     size_t pos{};
@@ -293,6 +307,38 @@ struct JsonParser {
                 if (!parseBool(s.temporary)) return false;
             } else if (key == L"pinned") {
                 if (!parseBool(s.pinned)) return false;
+            } else if (key == L"origin") {
+                std::wstring val;
+                if (!parseString(val)) return false;
+                s.origin = parseOriginStr(val);
+            } else {
+                if (!skipValue()) return false;
+            }
+            if (consume(',')) continue;
+            return consume('}');
+        }
+    }
+
+    bool parsePinnedClipEntry(ClipboardEntry& c) {
+        skipWs();
+        if (pos < src.size() && src[pos] == '"') {
+            if (!parseString(c.text)) return false;
+            c.pinned = true;
+            c.origin = ItemOrigin::ManualDrop;
+            return true;
+        }
+        if (!consume('{')) return false;
+        if (consume('}')) return true;
+        c.pinned = true;
+        while (true) {
+            std::wstring key;
+            if (!parseString(key) || !consume(':')) return false;
+            if (key == L"text") {
+                if (!parseString(c.text)) return false;
+            } else if (key == L"origin") {
+                std::wstring val;
+                if (!parseString(val)) return false;
+                c.origin = parseOriginStr(val);
             } else {
                 if (!skipValue()) return false;
             }
@@ -324,9 +370,9 @@ struct JsonParser {
                 if (!consume('[')) return false;
                 if (!consume(']')) {
                     while (true) {
-                        std::wstring text;
-                        if (!parseString(text)) return false;
-                        if (!text.empty()) outClip.push_back({std::move(text), false, true});
+                        ClipboardEntry entry;
+                        if (!parsePinnedClipEntry(entry)) return false;
+                        if (!entry.text.empty()) outClip.push_back(std::move(entry));
                         if (consume(',')) continue;
                         if (!consume(']')) return false;
                         break;
@@ -454,7 +500,7 @@ std::filesystem::path DropStore::saveTextToShelf(const std::wstring& text, const
     const std::string bytes = encodeUtf8(text);
     if (bytes.empty() || !writeAtomicUtf8(target, bytes)) return {};
     auto pos = std::find_if(shelf.begin(), shelf.end(), [](const ShelfEntry& e) { return !e.pinned; });
-    shelf.insert(pos, ShelfEntry{target, true, fileName, false});
+    shelf.insert(pos, ShelfEntry{target, true, fileName, false, false, 0, ItemOrigin::Generated});
     return target;
 }
 
@@ -495,6 +541,8 @@ bool DropStore::savePinned() const {
         appendJsonString(out, s.displayName);
         out += ",\"temporary\":";
         out += (s.temporary ? "true" : "false");
+        out += ",\"origin\":";
+        appendJsonString(out, originToStr(s.origin));
         out += "}";
     }
     out += "\n  ],\n  \"clipboard\": [";
@@ -503,8 +551,11 @@ bool DropStore::savePinned() const {
         if (!c.pinned) continue;
         if (!firstClip) out += ",";
         firstClip = false;
-        out += "\n    ";
+        out += "\n    {\"text\":";
         appendJsonString(out, c.text);
+        out += ",\"origin\":";
+        appendJsonString(out, originToStr(c.origin));
+        out += "}";
     }
     out += "\n  ]\n}\n";
     return writeAtomicUtf8(pinnedFile, out);
@@ -532,7 +583,13 @@ void DropStore::setShelfPinnedState(ShelfEntry& entry, bool pin) {
     }
 }
 
-bool DropStore::addShelfPaths(const std::vector<std::filesystem::path>& paths) {
+bool DropStore::matchesOriginFilter(ItemOrigin origin, OriginFilter filter) {
+    if (filter == OriginFilter::All) return true;
+    if (filter == OriginFilter::Auto) return origin == ItemOrigin::SystemCopy;
+    return origin != ItemOrigin::SystemCopy;
+}
+
+bool DropStore::addShelfPaths(const std::vector<std::filesystem::path>& paths, ItemOrigin origin) {
     if (paths.empty()) return false;
     std::vector<ShelfEntry> toAdd;
     for (const auto& p : paths) {
@@ -546,7 +603,7 @@ bool DropStore::addShelfPaths(const std::vector<std::filesystem::path>& paths) {
         for (const auto& e : shelf) {
             if (e.pinned && _wcsicmp(e.path.c_str(), p.c_str()) == 0) { alreadyPinned = true; break; }
         }
-        if (!alreadyPinned) toAdd.push_back({p, false});
+        if (!alreadyPinned) toAdd.push_back(ShelfEntry{p, false, {}, false, false, 0, origin});
     }
     if (toAdd.empty()) return false;
     auto pos = std::find_if(shelf.begin(), shelf.end(), [](const ShelfEntry& e) { return !e.pinned; });
@@ -561,9 +618,27 @@ bool DropStore::removeShelfItem(size_t index) {
     return true;
 }
 
-void DropStore::clearShelf() {
+size_t DropStore::removeSelectedShelf() {
+    size_t removed = 0;
     for (auto it = shelf.begin(); it != shelf.end();) {
-        if (it->pinned) {
+        if (it->selected && !it->pinned) {
+            if (it->temporary) DeleteFileW(it->path.c_str());
+            it = shelf.erase(it);
+            ++removed;
+        } else {
+            if (it->selected) {
+                it->selected = false;
+                it->selectionOrder = 0;
+            }
+            ++it;
+        }
+    }
+    return removed;
+}
+
+void DropStore::clearShelf(OriginFilter filter) {
+    for (auto it = shelf.begin(); it != shelf.end();) {
+        if (it->pinned || !matchesOriginFilter(it->origin, filter)) {
             ++it;
         } else {
             if (it->temporary) DeleteFileW(it->path.c_str());
@@ -578,8 +653,39 @@ void DropStore::toggleShelfSelection(size_t index) {
     shelf[index].selectionOrder = shelf[index].selected ? nextSelectionSeq++ : 0;
 }
 
-void DropStore::invertShelfSelection() {
+void DropStore::selectShelfRange(size_t a, size_t b, OriginFilter filter) {
+    if (shelf.empty()) return;
+    const size_t lo = std::min(a, b);
+    const size_t hi = std::min(std::max(a, b), shelf.size() - 1);
+    for (size_t i = lo; i <= hi; ++i) {
+        if (!matchesOriginFilter(shelf[i].origin, filter)) continue;
+        if (!shelf[i].selected) {
+            shelf[i].selected = true;
+            shelf[i].selectionOrder = nextSelectionSeq++;
+        }
+    }
+}
+
+void DropStore::selectAllShelf(OriginFilter filter) {
     for (auto& entry : shelf) {
+        if (!matchesOriginFilter(entry.origin, filter)) continue;
+        if (!entry.selected) {
+            entry.selected = true;
+            entry.selectionOrder = nextSelectionSeq++;
+        }
+    }
+}
+
+void DropStore::clearShelfSelection() {
+    for (auto& entry : shelf) {
+        entry.selected = false;
+        entry.selectionOrder = 0;
+    }
+}
+
+void DropStore::invertShelfSelection(OriginFilter filter) {
+    for (auto& entry : shelf) {
+        if (!matchesOriginFilter(entry.origin, filter)) continue;
         entry.selected = !entry.selected;
         entry.selectionOrder = entry.selected ? nextSelectionSeq++ : 0;
     }
@@ -699,6 +805,21 @@ bool DropStore::removePair(size_t index) {
     return savePairs();
 }
 
+size_t DropStore::removeSelectedPairs() {
+    size_t removed = 0;
+    for (auto it = pairs.begin(); it != pairs.end();) {
+        if (it->selected && !it->pinned) {
+            it = pairs.erase(it);
+            ++removed;
+        } else {
+            it->selected = false;
+            ++it;
+        }
+    }
+    if (removed > 0) savePairs();
+    return removed;
+}
+
 void DropStore::clearPairs() {
     pairs.erase(std::remove_if(pairs.begin(), pairs.end(), [](const WindowPair& p) { return !p.pinned; }),
                 pairs.end());
@@ -707,6 +828,21 @@ void DropStore::clearPairs() {
 
 void DropStore::togglePairSelection(size_t index) {
     if (index < pairs.size()) pairs[index].selected = !pairs[index].selected;
+}
+
+void DropStore::selectPairRange(size_t a, size_t b) {
+    if (pairs.empty()) return;
+    const size_t lo = std::min(a, b);
+    const size_t hi = std::min(std::max(a, b), pairs.size() - 1);
+    for (size_t i = lo; i <= hi; ++i) pairs[i].selected = true;
+}
+
+void DropStore::selectAllPairs() {
+    for (auto& p : pairs) p.selected = true;
+}
+
+void DropStore::clearPairSelection() {
+    for (auto& p : pairs) p.selected = false;
 }
 
 void DropStore::invertPairSelection() {
@@ -774,7 +910,7 @@ bool DropStore::cyclePairZone(size_t index, bool rightSide) {
     return savePairs();
 }
 
-void DropStore::addClipboardText(std::wstring text) {
+void DropStore::addClipboardText(std::wstring text, ItemOrigin origin) {
     if (text.empty()) return;
     if (text.size() > 32768) text.resize(32768);
     auto it = std::find_if(clipboard.begin(), clipboard.end(), [&](const ClipboardEntry& e) {
@@ -782,17 +918,18 @@ void DropStore::addClipboardText(std::wstring text) {
     });
     if (it != clipboard.end()) {
         if (it->pinned) return;
+        if (it->origin == ItemOrigin::ManualDrop) origin = ItemOrigin::ManualDrop;
         clipboard.erase(it);
     }
     auto insertPos = std::find_if(clipboard.begin(), clipboard.end(), [](const ClipboardEntry& e) {
         return !e.pinned;
     });
-    clipboard.insert(insertPos, ClipboardEntry{std::move(text), false, false, 0});
-    size_t unpinned = 0;
+    clipboard.insert(insertPos, ClipboardEntry{std::move(text), false, false, 0, origin});
+    size_t unpinnedAuto = 0;
     for (auto cIt = clipboard.begin(); cIt != clipboard.end();) {
-        if (cIt->pinned) {
+        if (cIt->pinned || cIt->origin != ItemOrigin::SystemCopy) {
             ++cIt;
-        } else if (++unpinned > 30) {
+        } else if (++unpinnedAuto > 30) {
             cIt = clipboard.erase(cIt);
         } else {
             ++cIt;
@@ -815,9 +952,28 @@ bool DropStore::removeClipboardEntry(size_t index) {
     return true;
 }
 
-void DropStore::clearClipboard() {
+size_t DropStore::removeSelectedClipboard() {
+    size_t removed = 0;
+    for (auto it = clipboard.begin(); it != clipboard.end();) {
+        if (it->selected && !it->pinned) {
+            it = clipboard.erase(it);
+            ++removed;
+        } else {
+            if (it->selected) {
+                it->selected = false;
+                it->selectionOrder = 0;
+            }
+            ++it;
+        }
+    }
+    return removed;
+}
+
+void DropStore::clearClipboard(OriginFilter filter) {
     clipboard.erase(std::remove_if(clipboard.begin(), clipboard.end(),
-                                   [](const ClipboardEntry& e) { return !e.pinned; }),
+                                   [&](const ClipboardEntry& e) {
+                                       return !e.pinned && matchesOriginFilter(e.origin, filter);
+                                   }),
                     clipboard.end());
 }
 
@@ -827,8 +983,39 @@ void DropStore::toggleClipboardSelection(size_t index) {
     clipboard[index].selectionOrder = clipboard[index].selected ? nextSelectionSeq++ : 0;
 }
 
-void DropStore::invertClipboardSelection() {
+void DropStore::selectClipboardRange(size_t a, size_t b, OriginFilter filter) {
+    if (clipboard.empty()) return;
+    const size_t lo = std::min(a, b);
+    const size_t hi = std::min(std::max(a, b), clipboard.size() - 1);
+    for (size_t i = lo; i <= hi; ++i) {
+        if (!matchesOriginFilter(clipboard[i].origin, filter)) continue;
+        if (!clipboard[i].selected) {
+            clipboard[i].selected = true;
+            clipboard[i].selectionOrder = nextSelectionSeq++;
+        }
+    }
+}
+
+void DropStore::selectAllClipboard(OriginFilter filter) {
     for (auto& entry : clipboard) {
+        if (!matchesOriginFilter(entry.origin, filter)) continue;
+        if (!entry.selected) {
+            entry.selected = true;
+            entry.selectionOrder = nextSelectionSeq++;
+        }
+    }
+}
+
+void DropStore::clearClipboardSelection() {
+    for (auto& entry : clipboard) {
+        entry.selected = false;
+        entry.selectionOrder = 0;
+    }
+}
+
+void DropStore::invertClipboardSelection(OriginFilter filter) {
+    for (auto& entry : clipboard) {
+        if (!matchesOriginFilter(entry.origin, filter)) continue;
         entry.selected = !entry.selected;
         entry.selectionOrder = entry.selected ? nextSelectionSeq++ : 0;
     }

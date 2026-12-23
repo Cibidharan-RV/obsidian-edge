@@ -120,6 +120,7 @@ ThemeColors resolveThemeColors(ThemeMode mode, ColorPalette palette) {
     c.onAccent = (lum > 185 && useLight) ? 0x111114u : 0xFFFFFFu;
     c.success = useLight ? 0x16A34Au : 0x4CAF50u;
     c.renamedTint = useLight ? 0xB45309u : 0xFFD54Fu;
+    c.autoTint = useLight ? 0x0284C7u : 0x38BDF8u;
 
     if (!useLight) {
         c.background = 0x0B0B0Cu;

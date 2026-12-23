@@ -21,6 +21,7 @@ struct ThemeColors {
     UINT32 accentHover{};
     UINT32 onAccent{};
     UINT32 renamedTint{};
+    UINT32 autoTint{};
     UINT32 success{};
     bool dark{true};
 };

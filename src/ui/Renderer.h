@@ -6,6 +6,8 @@
 #include <wrl/client.h>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,6 +15,9 @@
 #include "../core/DisplayMonitors.h"
 #include "../core/DropStore.h"
 #include "../core/WindowPairs.h"
+
+constexpr UINT PanelPreviewReady = WM_APP + 19;
+constexpr UINT PanelZipCompleted = WM_APP + 20;
 
 enum class Tab { Shelf, Clipboard, Notes, Pairs };
 
@@ -22,6 +27,7 @@ enum class SettingsDropdown {
     AwakeMode,
     Edge,
     Monitor,
+    Width,
     Theme,
     Palette
 };
@@ -59,12 +65,17 @@ enum class HitKind {
     SettingsAwakeAntiIdle,
     SettingsDropdownEdge,
     SettingsDropdownMonitor,
+    SettingsDropdownWidth,
+    SettingsWidthPreset,
+    SettingsHoverOpenToggle,
     SettingsDropdownTheme,
     SettingsDropdownPalette,
     SettingsDropdownAwakeMode,
     SettingsDropdownHotkeyPreset,
     ShelfCard,
     ShelfToggleSelect,
+    ShelfCancelSelection,
+    ShelfCycleFilter,
     ShelfPinItem,
     ShelfPinSelected,
     ShelfRename,
@@ -74,6 +85,8 @@ enum class HitKind {
     ShelfZip,
     ClipboardItem,
     ClipboardToggleSelect,
+    ClipboardCancelSelection,
+    ClipboardCycleFilter,
     ClipboardPinItem,
     ClipboardPinSelected,
     ClipboardMoveToNotes,
@@ -107,6 +120,7 @@ enum class HitKind {
     PairsLiveWindow,
     PairsCard,
     PairsToggleSelect,
+    PairsCancelSelection,
     PairsPinItem,
     PairsPinSelected,
     PairsInvert,
@@ -150,8 +164,14 @@ struct PanelViewState {
     TextExportSource textExportSource{TextExportSource::None};
     int textExportIndex{-1};
     bool dockLeft{true};
+    int panelWidthDip{332};
+    bool hoverToOpen{};
+    bool zipBusy{};
+    OriginFilter shelfFilter{OriginFilter::All};
+    OriginFilter clipboardFilter{OriginFilter::All};
     std::wstring monitorPref{L"Primary"};
     std::vector<MonitorChoice> monitors;
+    std::vector<LiveWindow> liveWindowsCache;
     ThemeMode themeMode{ThemeMode::Dark};
     ColorPalette palette{ColorPalette::Obsidian};
     ThemeColors colors{resolveThemeColors(ThemeMode::Dark, ColorPalette::Obsidian)};
@@ -175,7 +195,24 @@ class Renderer {
     struct PreviewCacheItem {
         Ptr<ID2D1Bitmap> bitmap;
         bool isVisualPreview{};
+        bool loading{};
         std::wstring subtitle;
+    };
+
+    struct DecodedPreview {
+        std::wstring key;
+        std::vector<uint8_t> bgra;
+        UINT width{};
+        UINT height{};
+        bool isVisualPreview{};
+        std::wstring subtitle;
+    };
+
+    struct AsyncPreviewHub {
+        std::mutex mtx;
+        std::vector<DecodedPreview> ready;
+        HWND notifyHwnd{};
+        bool alive{true};
     };
 
     Ptr<ID2D1Factory> factory;
@@ -184,6 +221,7 @@ class Renderer {
     Ptr<IDWriteTextFormat> icons, smallIcons, title, caption, body, leftTrim, smallTrim, badgeFont;
     Ptr<ID2D1HwndRenderTarget> target;
     Ptr<ID2D1SolidColorBrush> brush;
+    std::shared_ptr<AsyncPreviewHub> previewHub;
 
     std::vector<HitZone> zones;
     D2D1_RECT_F zipDropRect{};
@@ -205,6 +243,7 @@ class Renderer {
     void toggleSwitch(D2D1_RECT_F box, bool on, HitResult hit, const PanelViewState& view);
     void dropdownBox(D2D1_RECT_F box, const wchar_t* text, HitResult hit, bool isOpen,
                      const PanelViewState& view, UINT32 swatchColor = 0, bool showSwatch = false);
+    void paintScrollbar(float w, float top, float bottom, float scroll, float maximumScroll, const ThemeColors& c);
     void paintTextExportBar(float w, float y, const PanelViewState& view);
     void paintDropdownPopup(float w, float bodyTop, float bodyBottom, const PanelViewState& view);
     void checkbox(D2D1_RECT_F box, bool checked, bool hovered, HitKind kind, int index,
@@ -214,11 +253,12 @@ class Renderer {
     Ptr<ID2D1Bitmap> bitmapFromWicSource(IWICBitmapSource* source);
     Ptr<ID2D1Bitmap> bitmapFromHBitmap(HBITMAP hbm);
     Ptr<ID2D1Bitmap> bitmapFromHIcon(HICON icon);
-    const PreviewCacheItem* getShelfPreview(const ShelfEntry& entry);
+    Ptr<ID2D1Bitmap> bitmapFromBgra(const std::vector<uint8_t>& pixels, UINT w, UINT h);
+    const PreviewCacheItem* getShelfPreview(const ShelfEntry& entry, HWND notifyHwnd);
     ID2D1Bitmap* getAppIcon(const WindowTarget& target);
 
     void paintDockOverlay(float w, float h, const PanelViewState& view, float& scroll, float& maximumScroll);
-    void paintShelf(float w, float h, const DropStore& store, const PanelViewState& view,
+    void paintShelf(HWND hwnd, float w, float h, const DropStore& store, const PanelViewState& view,
                     float& scroll, float& maximumScroll);
     void paintClipboard(float w, float h, const DropStore& store, const PanelViewState& view,
                         float& scroll, float& maximumScroll);
@@ -230,6 +270,8 @@ class Renderer {
 public:
     bool initialize();
     void discard();
+    void shutdownAsync();
+    void consumeReadyPreviews();
     void pruneUnusedPreviews(const DropStore& store);
     void paint(HWND hwnd, UINT dpi, const PanelViewState& view, const DropStore& store,
                float& scroll, float& maximumScroll);
@@ -240,4 +282,5 @@ public:
     D2D1_RECT_F notesRect() const { return notesEditorRect; }
     D2D1_RECT_F exportNameRect() const { return textExportRect; }
     static int hit(float x, float y, float width);
+    ~Renderer();
 };

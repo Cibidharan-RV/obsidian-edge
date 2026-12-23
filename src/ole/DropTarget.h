@@ -13,6 +13,7 @@ constexpr UINT PanelQueryDraggingOut = WM_APP + 7;
 constexpr UINT PanelQueryDropOnZip = WM_APP + 8;
 constexpr UINT PanelZipDraggedItems = WM_APP + 9;
 constexpr UINT PanelMoveDraggedClipboardToNotes = WM_APP + 12;
+constexpr UINT PanelZipExternalPaths = WM_APP + 21;
 
 enum class DragContent { Other, Files, Text, Image };
 

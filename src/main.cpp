@@ -7,6 +7,7 @@
 #include "core/DropStore.h"
 #include <shlobj.h>
 #include <shellscalingapi.h>
+#include <algorithm>
 #include <cwchar>
 #include <filesystem>
 #include <string>
@@ -31,7 +32,8 @@ struct Application {
     EdgeSensorWindow edge;
     TrayIcon tray;
     UINT taskbarCreated{};
-    bool left{true}, shortcutRegistered{}, clipboardListening{}, captureClipboardEnabled{true}, keepAwake{};
+    bool left{true}, shortcutRegistered{}, clipboardListening{}, captureClipboardEnabled{true}, keepAwake{}, hoverToOpen{};
+    int panelWidthDip{340};
     Tab lastTextDropTab{Tab::Notes};
     ThemeMode themeMode{ThemeMode::Dark};
     ColorPalette colorPalette{ColorPalette::Obsidian};
@@ -161,6 +163,8 @@ struct Application {
         GetPrivateProfileStringW(L"Panel", L"Palette", L"Obsidian", palStr, 32, config.c_str());
         GetPrivateProfileStringW(L"Panel", L"AwakeMode", L"Power", awakeStr, 32, config.c_str());
         captureClipboardEnabled = GetPrivateProfileIntW(L"Panel", L"CaptureClipboard", 1, config.c_str()) != 0;
+        panelWidthDip = std::clamp<int>(GetPrivateProfileIntW(L"Panel", L"PanelWidth", 340, config.c_str()), 280, 520);
+        hoverToOpen = GetPrivateProfileIntW(L"Panel", L"HoverToOpen", 0, config.c_str()) != 0;
 
         left = _wcsicmp(dock, L"Right") != 0;
         monitorPref = monitor;
@@ -196,7 +200,15 @@ struct Application {
             captureClipboardEnabled ? L"1" : L"0", config.c_str()) != FALSE;
         const bool okAwake = WritePrivateProfileStringW(L"Panel", L"AwakeMode",
             awakeModeKey(awakeMode), config.c_str()) != FALSE;
-        return okHk && okDock && okMon && okTextTab && okTheme && okPal && okCap && okAwake;
+        const std::wstring widthStr = std::to_wstring(panelWidthDip);
+        const bool okW = WritePrivateProfileStringW(L"Panel", L"PanelWidth", widthStr.c_str(), config.c_str()) != FALSE;
+        const bool okHover = WritePrivateProfileStringW(L"Panel", L"HoverToOpen", hoverToOpen ? L"1" : L"0", config.c_str()) != FALSE;
+        return okHk && okDock && okMon && okTextTab && okTheme && okPal && okCap && okAwake && okW && okHover;
+    }
+
+    void syncEdgeVisuals() {
+        const auto colors = resolveThemeColors(themeMode, colorPalette);
+        edge.syncVisuals(colors.accent, keepAwake, !store.shelf.empty(), hoverToOpen);
     }
 
     void applyKeepAwake() {
@@ -210,6 +222,7 @@ struct Application {
             SetThreadExecutionState(ES_CONTINUOUS);
         }
         panel.syncKeepAwake(keepAwake, awakeMode);
+        syncEdgeVisuals();
     }
 
     void pulseAntiIdle() {
@@ -258,7 +271,10 @@ struct Application {
                 }
             }
             CloseClipboard();
-            if (store.addShelfPaths(paths)) panel.refresh();
+            if (store.addShelfPaths(paths, ItemOrigin::SystemCopy)) {
+                panel.refresh();
+                syncEdgeVisuals();
+            }
             return;
         }
 
@@ -272,7 +288,7 @@ struct Application {
                 std::wstring text(chars, wcsnlen_s(chars, maxChars));
                 GlobalUnlock(data);
                 if (!text.empty()) {
-                    store.addClipboardText(std::move(text));
+                    store.addClipboardText(std::move(text), ItemOrigin::SystemCopy);
                     panel.refresh();
                 }
             }
@@ -297,9 +313,11 @@ struct Application {
         panel.syncAppearance(themeMode, colorPalette, formatHotkeyString(hotkey));
         panel.syncCaptureClipboard(captureClipboardEnabled);
         panel.syncKeepAwake(keepAwake, awakeMode);
+        panel.syncPanelOptions(panelWidthDip, hoverToOpen);
         layout(isFollowMode()
             ? resolveActiveFocusOrCursorMonitor(controller, panel.handle(), edge.sensorHandle(), edge.pillHandle())
             : resolveMonitorChoice(monitorPref));
+        syncEdgeVisuals();
         syncFollowTracking();
         taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         if (!tray.create(controller)) return false;
@@ -366,6 +384,13 @@ struct Application {
         switch (m) {
         case WM_CLOSE: PostQuitMessage(0); return 0;
         case TogglePanel: app->toggle(false); return 0;
+        case OpenPanelHover:
+            if (!app->panel.isOpen()) {
+                if (app->isFollowMode()) app->layout(app->currentMonitor());
+                else app->layout(resolveMonitorChoice(app->monitorPref));
+                app->panel.openIfClosed();
+            }
+            return 0;
         case DragHoverChanged: {
             const auto content = static_cast<DragContent>(l);
             const Tab destination = content == DragContent::Text ? app->lastTextDropTab : Tab::Shelf;
@@ -403,11 +428,13 @@ struct Application {
         case PanelThemeChanged:
             app->themeMode = static_cast<ThemeMode>(p);
             app->panel.syncAppearance(app->themeMode, app->colorPalette, formatHotkeyString(app->hotkey));
+            app->syncEdgeVisuals();
             app->saveSettings();
             return 0;
         case PanelPaletteChanged:
             app->colorPalette = static_cast<ColorPalette>(p);
             app->panel.syncAppearance(app->themeMode, app->colorPalette, formatHotkeyString(app->hotkey));
+            app->syncEdgeVisuals();
             app->saveSettings();
             return 0;
         case PanelHotkeyChanged: {
@@ -431,6 +458,18 @@ struct Application {
             app->applyKeepAwake();
             app->saveSettings();
             return 0;
+        case PanelWidthChanged:
+            app->panelWidthDip = std::clamp<int>(static_cast<int>(p), 280, 520);
+            app->saveSettings();
+            return 0;
+        case PanelHoverOpenChanged:
+            app->hoverToOpen = p != 0;
+            app->syncEdgeVisuals();
+            app->saveSettings();
+            return 0;
+        case PanelShelfCountChanged:
+            app->syncEdgeVisuals();
+            return 0;
         case WM_TIMER:
             if (p == awakeTimerId) app->pulseAntiIdle();
             else if (p == followTimerId) app->onFollowTimer();
@@ -448,6 +487,7 @@ struct Application {
         case WM_DWM_COLOR_CHANGED:
             if (app->colorPalette == ColorPalette::System) {
                 app->panel.syncAppearance(app->themeMode, app->colorPalette, formatHotkeyString(app->hotkey));
+                app->syncEdgeVisuals();
             }
             return 0;
         case WM_DISPLAYCHANGE:
@@ -455,6 +495,7 @@ struct Application {
             if (app->area.bottom != app->area.top) app->layout(resolveMonitorChoice(app->monitorPref));
             if (app->themeMode == ThemeMode::System || app->colorPalette == ColorPalette::System) {
                 app->panel.syncAppearance(app->themeMode, app->colorPalette, formatHotkeyString(app->hotkey));
+                app->syncEdgeVisuals();
             }
             return 0;
         }

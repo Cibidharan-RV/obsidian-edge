@@ -96,10 +96,15 @@ std::wstring headerHintText(const PanelViewState& view) {
     default: break;
     }
     switch (view.contentHover.kind) {
+    case HitKind::ShelfCancelSelection:
+    case HitKind::ClipboardCancelSelection:
+    case HitKind::PairsCancelSelection: return L"Cancel selection (Esc)";
+    case HitKind::ShelfCycleFilter:
+    case HitKind::ClipboardCycleFilter: return L"Filter items: All / Dropped / Auto-copied";
     case HitKind::ShelfPinSelected: return L"Pin or unpin selected Shelf items";
     case HitKind::ShelfInvert: return L"Invert Shelf selection";
-    case HitKind::ShelfClear: return L"Clear unpinned Shelf items";
-    case HitKind::ShelfZip: return L"Drop files or zip selected Shelf items";
+    case HitKind::ShelfClear: return L"Remove selected (or clear unpinned Shelf items)";
+    case HitKind::ShelfZip: return view.zipBusy ? L"Creating zip archive..." : L"Drop files or zip selected Shelf items";
     case HitKind::ShelfPinItem: return L"Pin or unpin item";
     case HitKind::ShelfRename: return L"Rename destination filename (no disk copy)";
     case HitKind::ShelfRemove: return L"Remove from Shelf";
@@ -111,7 +116,7 @@ std::wstring headerHintText(const PanelViewState& view) {
     case HitKind::NotesSaveToFile: return L"Save as file on Shelf (.txt default or custom .ext)";
     case HitKind::ClipboardPinSelected: return L"Pin or unpin selected Clipboard entries";
     case HitKind::ClipboardInvert: return L"Invert Clipboard selection";
-    case HitKind::ClipboardClear: return L"Clear unpinned Clipboard entries";
+    case HitKind::ClipboardClear: return L"Remove selected (or clear unpinned Clipboard entries)";
     case HitKind::ClipboardPinItem: return L"Pin or unpin snippet";
     case HitKind::ClipboardRemove: return L"Remove snippet";
     case HitKind::ClipboardViewBack: return L"Back to Clipboard list (edits kept)";
@@ -128,7 +133,7 @@ std::wstring headerHintText(const PanelViewState& view) {
     case HitKind::PairsPickCancel: return L"Close window picker";
     case HitKind::PairsPinSelected: return L"Pin or unpin selected pairs";
     case HitKind::PairsInvert: return L"Invert pair selection";
-    case HitKind::PairsClear: return L"Clear unpinned pairs";
+    case HitKind::PairsClear: return L"Remove selected (or clear unpinned pairs)";
     case HitKind::PairsSwap: return L"Swap Left and Right window slots";
     case HitKind::PairsPinItem: return L"Pin or unpin window pair";
     case HitKind::PairsRemove: return L"Remove window pair";
@@ -138,6 +143,82 @@ std::wstring headerHintText(const PanelViewState& view) {
     case HitKind::PairsCardRightZone: return L"Cycle window snap zone (Auto, Left, Right, Full)";
     default: return {};
     }
+}
+
+const wchar_t* filterChipLabel(OriginFilter f) {
+    switch (f) {
+    case OriginFilter::Manual: return L"Dropped";
+    case OriginFilter::Auto: return L"Auto";
+    case OriginFilter::All: default: return L"All";
+    }
+}
+
+const wchar_t* originPrefix(ItemOrigin origin) {
+    switch (origin) {
+    case ItemOrigin::SystemCopy: return L"Auto";
+    case ItemOrigin::Generated: return L"File";
+    case ItemOrigin::ManualDrop: default: return L"Drop";
+    }
+}
+
+UINT32 originRailColor(ItemOrigin origin, const ThemeColors& c) {
+    switch (origin) {
+    case ItemOrigin::SystemCopy: return c.autoTint;
+    case ItemOrigin::Generated: return c.renamedTint;
+    case ItemOrigin::ManualDrop: default: return c.accent;
+    }
+}
+
+bool decodeWicToBgra(IWICImagingFactory* wicFactory, IWICBitmapSource* source,
+                     std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH) {
+    if (!wicFactory || !source) return false;
+    UINT w{}, h{};
+    if (FAILED(source->GetSize(&w, &h)) || w == 0 || h == 0) return false;
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    if (FAILED(wicFactory->CreateFormatConverter(&converter))) return false;
+    if (FAILED(converter->Initialize(source, GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+        return false;
+    const UINT stride = w * 4;
+    outBgra.resize(static_cast<size_t>(stride) * static_cast<size_t>(h));
+    if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(outBgra.size()), outBgra.data()))) {
+        outBgra.clear();
+        return false;
+    }
+    outW = w;
+    outH = h;
+    return true;
+}
+
+bool extractHBitmapToBgra(HBITMAP hbm, std::vector<uint8_t>& outBgra, UINT& outW, UINT& outH) {
+    if (!hbm) return false;
+    BITMAP bm{};
+    if (!GetObjectW(hbm, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) return false;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = bm.bmWidth;
+    bmi.bmiHeader.biHeight = -bm.bmHeight;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    outBgra.resize(static_cast<size_t>(bm.bmWidth) * static_cast<size_t>(bm.bmHeight) * 4);
+    HDC screenDc = GetDC(nullptr);
+    const int lines = GetDIBits(screenDc, hbm, 0, static_cast<UINT>(bm.bmHeight), outBgra.data(), &bmi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, screenDc);
+    if (!lines) {
+        outBgra.clear();
+        return false;
+    }
+    bool anyAlpha = false;
+    for (size_t i = 3; i < outBgra.size(); i += 4) {
+        if (outBgra[i] != 0) { anyAlpha = true; break; }
+    }
+    if (!anyAlpha) {
+        for (size_t i = 3; i < outBgra.size(); i += 4) outBgra[i] = 255;
+    }
+    outW = static_cast<UINT>(bm.bmWidth);
+    outH = static_cast<UINT>(bm.bmHeight);
+    return true;
 }
 }
 
@@ -188,7 +269,21 @@ bool Renderer::initialize() {
             f->SetTrimming(&trimming, ellipsis.Get());
         }
     }
+    if (!previewHub) previewHub = std::make_shared<AsyncPreviewHub>();
     return true;
+}
+
+Renderer::~Renderer() {
+    shutdownAsync();
+}
+
+void Renderer::shutdownAsync() {
+    if (previewHub) {
+        std::lock_guard<std::mutex> lock(previewHub->mtx);
+        previewHub->alive = false;
+        previewHub->notifyHwnd = nullptr;
+        previewHub->ready.clear();
+    }
 }
 
 void Renderer::discard() {
@@ -196,6 +291,25 @@ void Renderer::discard() {
     target.Reset();
     shelfPreviews.clear();
     appIcons.clear();
+}
+
+void Renderer::consumeReadyPreviews() {
+    if (!previewHub) return;
+    std::vector<DecodedPreview> batch;
+    {
+        std::lock_guard<std::mutex> lock(previewHub->mtx);
+        batch.swap(previewHub->ready);
+    }
+    for (auto& d : batch) {
+        auto it = shelfPreviews.find(d.key);
+        if (it == shelfPreviews.end()) continue;
+        it->second.loading = false;
+        if (!d.subtitle.empty()) it->second.subtitle = std::move(d.subtitle);
+        it->second.isVisualPreview = d.isVisualPreview;
+        if (!d.bgra.empty() && d.width > 0 && d.height > 0 && target) {
+            it->second.bitmap = bitmapFromBgra(d.bgra, d.width, d.height);
+        }
+    }
 }
 
 void Renderer::pruneUnusedPreviews(const DropStore& store) {
@@ -336,6 +450,19 @@ void Renderer::dropdownBox(D2D1_RECT_F box, const wchar_t* text, HitResult hit, 
     pushZone(box, hit.kind, hit.index);
 }
 
+void Renderer::paintScrollbar(float w, float top, float bottom, float scroll, float maximumScroll, const ThemeColors& c) {
+    if (maximumScroll <= 0.5f) return;
+    const float trackH = bottom - top;
+    if (trackH < 24.f) return;
+    const float ratio = trackH / (trackH + maximumScroll);
+    const float thumbH = std::clamp(trackH * ratio, 22.f, trackH);
+    const float progress = std::clamp(scroll / maximumScroll, 0.f, 1.f);
+    const float thumbTop = top + (trackH - thumbH) * progress;
+    const D2D1_RECT_F thumb{w - 6.f, thumbTop, w - 2.5f, thumbTop + thumbH};
+    brush->SetColor(D2D1::ColorF(c.secondary, 0.45f));
+    target->FillRoundedRectangle(D2D1::RoundedRect(thumb, 2.f, 2.f), brush.Get());
+}
+
 void Renderer::paintTextExportBar(float w, float y, const PanelViewState& view) {
     const auto& c = view.colors;
     const D2D1_RECT_F bar{10, y, w - 10, y + 32.f};
@@ -379,41 +506,21 @@ Renderer::Ptr<ID2D1Bitmap> Renderer::bitmapFromWicSource(IWICBitmapSource* sourc
     return bmp;
 }
 
-Renderer::Ptr<ID2D1Bitmap> Renderer::bitmapFromHBitmap(HBITMAP hbm) {
-    if (!target || !hbm) return nullptr;
-    BITMAP bm{};
-    if (!GetObjectW(hbm, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) return nullptr;
-
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = bm.bmWidth;
-    bmi.bmiHeader.biHeight = -bm.bmHeight;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    std::vector<uint8_t> pixels(static_cast<size_t>(bm.bmWidth) * static_cast<size_t>(bm.bmHeight) * 4);
-    HDC screenDc = GetDC(nullptr);
-    const int lines = GetDIBits(screenDc, hbm, 0, static_cast<UINT>(bm.bmHeight), pixels.data(), &bmi, DIB_RGB_COLORS);
-    ReleaseDC(nullptr, screenDc);
-    if (!lines) return nullptr;
-
-    bool anyAlpha = false;
-    for (size_t i = 3; i < pixels.size(); i += 4) {
-        if (pixels[i] != 0) { anyAlpha = true; break; }
-    }
-    if (!anyAlpha) {
-        for (size_t i = 3; i < pixels.size(); i += 4) pixels[i] = 255;
-    }
-
+Renderer::Ptr<ID2D1Bitmap> Renderer::bitmapFromBgra(const std::vector<uint8_t>& pixels, UINT w, UINT h) {
+    if (!target || pixels.empty() || w == 0 || h == 0) return nullptr;
     Ptr<ID2D1Bitmap> bmp;
     const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-    if (FAILED(target->CreateBitmap(
-            D2D1::SizeU(static_cast<UINT32>(bm.bmWidth), static_cast<UINT32>(bm.bmHeight)),
-            pixels.data(), static_cast<UINT32>(bm.bmWidth * 4), props, &bmp)))
+    if (FAILED(target->CreateBitmap(D2D1::SizeU(w, h), pixels.data(), w * 4, props, &bmp)))
         return nullptr;
     return bmp;
+}
+
+Renderer::Ptr<ID2D1Bitmap> Renderer::bitmapFromHBitmap(HBITMAP hbm) {
+    std::vector<uint8_t> pixels;
+    UINT w{}, h{};
+    if (!extractHBitmapToBgra(hbm, pixels, w, h)) return nullptr;
+    return bitmapFromBgra(pixels, w, h);
 }
 
 Renderer::Ptr<ID2D1Bitmap> Renderer::bitmapFromHIcon(HICON icon) {
@@ -423,7 +530,7 @@ Renderer::Ptr<ID2D1Bitmap> Renderer::bitmapFromHIcon(HICON icon) {
     return bitmapFromWicSource(wicBmp.Get());
 }
 
-const Renderer::PreviewCacheItem* Renderer::getShelfPreview(const ShelfEntry& entry) {
+const Renderer::PreviewCacheItem* Renderer::getShelfPreview(const ShelfEntry& entry, HWND notifyHwnd) {
     const std::wstring key = entry.path.wstring();
     auto it = shelfPreviews.find(key);
     if (it != shelfPreviews.end()) return &it->second;
@@ -441,78 +548,127 @@ const Renderer::PreviewCacheItem* Renderer::getShelfPreview(const ShelfEntry& en
     if (!extLabel.empty() && extLabel[0] == L'.') extLabel.erase(0, 1);
     for (auto& ch : extLabel) ch = static_cast<wchar_t>(std::towupper(ch));
 
-    if (exists && !isDir && wic && isImageExtension(ext)) {
-        Ptr<IWICBitmapDecoder> decoder;
-        if (SUCCEEDED(wic->CreateDecoderFromFilename(key.c_str(), nullptr, GENERIC_READ,
-                WICDecodeMetadataCacheOnLoad, &decoder))) {
-            Ptr<IWICBitmapFrameDecode> frame;
-            if (SUCCEEDED(decoder->GetFrame(0, &frame))) {
-                UINT origW{}, origH{};
-                frame->GetSize(&origW, &origH);
-                if (origW > 0 && origH > 0) {
-                    const float maxW = 520.f, maxH = 240.f;
-                    const float scale = std::min({1.f, maxW / static_cast<float>(origW), maxH / static_cast<float>(origH)});
-                    const UINT dstW = std::max(1u, static_cast<UINT>(origW * scale));
-                    const UINT dstH = std::max(1u, static_cast<UINT>(origH * scale));
-                    if (scale < 1.f) {
-                        Ptr<IWICBitmapScaler> scaler;
-                        if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
-                            SUCCEEDED(scaler->Initialize(frame.Get(), dstW, dstH, WICBitmapInterpolationModeFant))) {
-                            item.bitmap = bitmapFromWicSource(scaler.Get());
-                        }
-                    } else {
-                        item.bitmap = bitmapFromWicSource(frame.Get());
-                    }
-                    if (item.bitmap) {
-                        item.isVisualPreview = true;
-                        wchar_t dimBuf[96]{};
-                        swprintf_s(dimBuf, L"%u \u00D7 %u  \u2022  %s", origW, origH, formatBytes(fileBytes).c_str());
-                        item.subtitle = dimBuf;
-                    }
-                }
-            }
-        }
-    }
-
-    if (!item.bitmap && exists) {
-        Ptr<IShellItemImageFactory> factoryItem;
-        if (SUCCEEDED(SHCreateItemFromParsingName(key.c_str(), nullptr, IID_PPV_ARGS(&factoryItem)))) {
-            HBITMAP hbm{};
-            if (!isDir && SUCCEEDED(factoryItem->GetImage(SIZE{280, 160}, SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT, &hbm)) && hbm) {
-                item.bitmap = bitmapFromHBitmap(hbm);
-                DeleteObject(hbm);
-                if (item.bitmap) item.isVisualPreview = true;
-            }
-            if (!item.bitmap && SUCCEEDED(factoryItem->GetImage(SIZE{96, 96}, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT, &hbm)) && hbm) {
-                item.bitmap = bitmapFromHBitmap(hbm);
-                DeleteObject(hbm);
-            }
-        }
-    }
-
-    if (!item.bitmap) {
-        SHFILEINFOW sfi{};
-        const DWORD attrs = isDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
-        if (SHGetFileInfoW(key.c_str(), attrs, &sfi, sizeof(sfi),
-                SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES) && sfi.hIcon) {
-            item.bitmap = bitmapFromHIcon(sfi.hIcon);
-            DestroyIcon(sfi.hIcon);
-        }
-    }
-
-    if (item.subtitle.empty()) {
-        if (isDir) {
-            item.subtitle = L"Folder";
-        } else if (exists) {
-            item.subtitle = extLabel.empty() ? formatBytes(fileBytes)
-                                             : (extLabel + L"  \u2022  " + formatBytes(fileBytes));
-        } else {
-            item.subtitle = entry.path.parent_path().filename().wstring();
-            if (item.subtitle.empty()) item.subtitle = L"File";
-        }
+    item.isVisualPreview = exists && !isDir && isImageExtension(ext);
+    item.loading = true;
+    if (isDir) {
+        item.subtitle = L"Folder";
+    } else if (exists) {
+        item.subtitle = extLabel.empty() ? formatBytes(fileBytes)
+                                         : (extLabel + L"  \u2022  " + formatBytes(fileBytes));
+    } else {
+        item.subtitle = entry.path.parent_path().filename().wstring();
+        if (item.subtitle.empty()) item.subtitle = L"File";
     }
 
     auto [inserted, _] = shelfPreviews.emplace(key, std::move(item));
+
+    if (previewHub && notifyHwnd) {
+        struct PreviewJob {
+            std::shared_ptr<AsyncPreviewHub> hub;
+            std::wstring key;
+            std::wstring ext;
+            bool exists{};
+            bool isDir{};
+            uint64_t fileBytes{};
+        };
+        {
+            std::lock_guard<std::mutex> lock(previewHub->mtx);
+            previewHub->notifyHwnd = notifyHwnd;
+        }
+        auto* job = new PreviewJob{previewHub, key, ext, exists, isDir, fileBytes};
+        const BOOL submitted = TrySubmitThreadpoolCallback(
+            [](PTP_CALLBACK_INSTANCE, PVOID ctx) {
+                std::unique_ptr<PreviewJob> j(static_cast<PreviewJob*>(ctx));
+                const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                DecodedPreview out;
+                out.key = j->key;
+                out.isVisualPreview = j->exists && !j->isDir && isImageExtension(j->ext);
+
+                Microsoft::WRL::ComPtr<IWICImagingFactory> localWic;
+                CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&localWic));
+
+                if (j->exists && !j->isDir && localWic && isImageExtension(j->ext)) {
+                    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+                    if (SUCCEEDED(localWic->CreateDecoderFromFilename(j->key.c_str(), nullptr, GENERIC_READ,
+                            WICDecodeMetadataCacheOnLoad, &decoder))) {
+                        Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+                        if (SUCCEEDED(decoder->GetFrame(0, &frame))) {
+                            UINT origW{}, origH{};
+                            frame->GetSize(&origW, &origH);
+                            if (origW > 0 && origH > 0) {
+                                const float maxW = 520.f, maxH = 240.f;
+                                const float scale = std::min({1.f, maxW / static_cast<float>(origW), maxH / static_cast<float>(origH)});
+                                const UINT dstW = std::max(1u, static_cast<UINT>(origW * scale));
+                                const UINT dstH = std::max(1u, static_cast<UINT>(origH * scale));
+                                bool decoded = false;
+                                if (scale < 1.f) {
+                                    Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+                                    if (SUCCEEDED(localWic->CreateBitmapScaler(&scaler)) &&
+                                        SUCCEEDED(scaler->Initialize(frame.Get(), dstW, dstH, WICBitmapInterpolationModeFant))) {
+                                        decoded = decodeWicToBgra(localWic.Get(), scaler.Get(), out.bgra, out.width, out.height);
+                                    }
+                                } else {
+                                    decoded = decodeWicToBgra(localWic.Get(), frame.Get(), out.bgra, out.width, out.height);
+                                }
+                                if (decoded) {
+                                    out.isVisualPreview = true;
+                                    wchar_t dimBuf[96]{};
+                                    swprintf_s(dimBuf, L"%u \u00D7 %u  \u2022  %s", origW, origH, formatBytes(j->fileBytes).c_str());
+                                    out.subtitle = dimBuf;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (out.bgra.empty() && j->exists) {
+                    Microsoft::WRL::ComPtr<IShellItemImageFactory> factoryItem;
+                    if (SUCCEEDED(SHCreateItemFromParsingName(j->key.c_str(), nullptr, IID_PPV_ARGS(&factoryItem)))) {
+                        HBITMAP hbm{};
+                        if (!j->isDir && SUCCEEDED(factoryItem->GetImage(SIZE{280, 160}, SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT, &hbm)) && hbm) {
+                            if (extractHBitmapToBgra(hbm, out.bgra, out.width, out.height)) out.isVisualPreview = true;
+                            DeleteObject(hbm);
+                        }
+                        if (out.bgra.empty() && SUCCEEDED(factoryItem->GetImage(SIZE{96, 96}, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT, &hbm)) && hbm) {
+                            extractHBitmapToBgra(hbm, out.bgra, out.width, out.height);
+                            out.isVisualPreview = false;
+                            DeleteObject(hbm);
+                        }
+                    }
+                }
+
+                if (out.bgra.empty() && localWic) {
+                    SHFILEINFOW sfi{};
+                    const DWORD attrs = j->isDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+                    if (SHGetFileInfoW(j->key.c_str(), attrs, &sfi, sizeof(sfi),
+                            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES) && sfi.hIcon) {
+                        Microsoft::WRL::ComPtr<IWICBitmap> wicBmp;
+                        if (SUCCEEDED(localWic->CreateBitmapFromHICON(sfi.hIcon, &wicBmp))) {
+                            decodeWicToBgra(localWic.Get(), wicBmp.Get(), out.bgra, out.width, out.height);
+                            out.isVisualPreview = false;
+                        }
+                        DestroyIcon(sfi.hIcon);
+                    }
+                }
+
+                if (SUCCEEDED(coHr)) CoUninitialize();
+
+                HWND targetHwnd = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(j->hub->mtx);
+                    if (j->hub->alive) {
+                        j->hub->ready.push_back(std::move(out));
+                        targetHwnd = j->hub->notifyHwnd;
+                    }
+                }
+                if (targetHwnd) PostMessageW(targetHwnd, PanelPreviewReady, 0, 0);
+            },
+            job, nullptr);
+        if (!submitted) {
+            delete job;
+            inserted->second.loading = false;
+        }
+    }
     return &inserted->second;
 }
 
@@ -616,6 +772,15 @@ void Renderer::paintDropdownPopup(float, float bodyTop, float bodyBottom, const 
         }
         break;
     }
+    case SettingsDropdown::Width: {
+        static constexpr int widths[]{300, 340, 420};
+        static constexpr const wchar_t* names[]{L"Compact (300 px)", L"Standard (340 px)", L"Wide (420 px)"};
+        for (int i = 0; i < 3; ++i) {
+            items.push_back({names[i], {HitKind::SettingsWidthPreset, widths[i]},
+                             std::abs(view.panelWidthDip - widths[i]) <= 6, false, 0});
+        }
+        break;
+    }
     case SettingsDropdown::Theme:
         items.push_back({L"System", {HitKind::SettingsThemeSystem, -1}, view.themeMode == ThemeMode::System, false, 0});
         items.push_back({L"Dark", {HitKind::SettingsThemeDark, -1}, view.themeMode == ThemeMode::Dark, false, 0});
@@ -697,7 +862,7 @@ void Renderer::paintDockOverlay(float w, float h, const PanelViewState& view, fl
     const float cardPad = 6.f;
     const float gap = 10.f;
     const float behaviorH = headerH + 4.f * rowH + cardPad;
-    const float positionH = headerH + 2.f * rowH + cardPad;
+    const float positionH = headerH + 4.f * rowH + cardPad;
     const float appearanceH = headerH + 2.f * rowH + cardPad;
     const float totalHeight = behaviorH + gap + positionH + gap + appearanceH + 12.f;
 
@@ -790,6 +955,25 @@ void Renderer::paintDockOverlay(float w, float h, const PanelViewState& view, fl
         const bool monOpen = view.openDropdown == SettingsDropdown::Monitor;
         dropdownBox(monDrop, monTxt.c_str(), {HitKind::SettingsDropdownMonitor, -1}, monOpen, view);
         if (monOpen) settingsAnchorRect = monDrop;
+        ry += rowH;
+
+        // Panel Width dropdown
+        label(L"Panel Width", smallTrim.Get(), {18, ry, ctrlLeft - 6.f, ry + rowH}, c.primary);
+        wchar_t widthBuf[32]{};
+        if (std::abs(view.panelWidthDip - 300) <= 6) swprintf_s(widthBuf, L"Compact (300 px)");
+        else if (std::abs(view.panelWidthDip - 340) <= 6) swprintf_s(widthBuf, L"Standard (340 px)");
+        else if (std::abs(view.panelWidthDip - 420) <= 6) swprintf_s(widthBuf, L"Wide (420 px)");
+        else swprintf_s(widthBuf, L"Custom (%d px)", view.panelWidthDip);
+        const D2D1_RECT_F widthDrop{ctrlLeft, ry + 4.f, ctrlRight, ry + rowH - 4.f};
+        const bool widthOpen = view.openDropdown == SettingsDropdown::Width;
+        dropdownBox(widthDrop, widthBuf, {HitKind::SettingsDropdownWidth, -1}, widthOpen, view);
+        if (widthOpen) settingsAnchorRect = widthDrop;
+        ry += rowH;
+
+        // Hover edge to open toggle
+        label(L"Hover Edge to Open", smallTrim.Get(), {18, ry, ctrlLeft - 6.f, ry + rowH}, c.primary);
+        toggleSwitch({ctrlLeft, ry, ctrlRight, ry + rowH}, view.hoverToOpen,
+                     {HitKind::SettingsHoverOpenToggle, -1}, view);
     }
 
     // 3. Appearance
@@ -817,19 +1001,20 @@ void Renderer::paintDockOverlay(float w, float h, const PanelViewState& view, fl
     }
 
     target->PopAxisAlignedClip();
+    paintScrollbar(w, bodyTop, bodyBottom, scroll, maximumScroll, c);
 
     // Render any open dropdown floating popup above scrolled cards cleanly.
     paintDropdownPopup(w, bodyTop, bodyBottom, view);
 }
 
-void Renderer::paintShelf(float w, float h, const DropStore& store, const PanelViewState& view,
+void Renderer::paintShelf(HWND hwnd, float w, float h, const DropStore& store, const PanelViewState& view,
                           float& scroll, float& maximumScroll) {
     const auto& c = view.colors;
     const size_t selCount = store.selectedShelfCount();
 
     const D2D1_RECT_F zipRect{10, h - 46, w - 10, h - 10};
     zipDropRect = zipRect;
-    const bool zipHover = view.dragOverZip || (view.contentHover.kind == HitKind::ShelfZip);
+    const bool zipHover = !view.zipBusy && (view.dragOverZip || (view.contentHover.kind == HitKind::ShelfZip));
     const bool zipPrimary = selCount > 0 || view.dragOverZip;
     UINT32 zipBg = zipPrimary ? (zipHover ? c.accentHover : c.accent) : (zipHover ? c.hover : c.surface);
     UINT32 zipBorder = (view.dragOverZip || zipPrimary) ? c.accent : c.border;
@@ -840,7 +1025,9 @@ void Renderer::paintShelf(float w, float h, const DropStore& store, const PanelV
     target->DrawRoundedRectangle(D2D1::RoundedRect(zipRect, 6, 6), brush.Get(), view.dragOverZip ? 1.8f : 1.f);
 
     wchar_t zipLabel[96]{};
-    if (view.dragOverZip) {
+    if (view.zipBusy) {
+        swprintf_s(zipLabel, L"Creating .zip archive...");
+    } else if (view.dragOverZip) {
         swprintf_s(zipLabel, L"Drop files to create .zip");
     } else if (selCount > 0) {
         swprintf_s(zipLabel, L"Zip (%zu) to Shelf", selCount);
@@ -850,7 +1037,7 @@ void Renderer::paintShelf(float w, float h, const DropStore& store, const PanelV
     const UINT32 zipFg = (zipPrimary && !view.dragOverZip) ? c.onAccent : c.primary;
     label(L"\uE7B8", icons.Get(), {zipRect.left + 14, zipRect.top, zipRect.left + 40, zipRect.bottom}, zipFg);
     label(zipLabel, caption.Get(), {zipRect.left + 28, zipRect.top, zipRect.right - 10, zipRect.bottom}, zipFg);
-    pushZone(zipRect, HitKind::ShelfZip, -1);
+    if (!view.zipBusy) pushZone(zipRect, HitKind::ShelfZip, -1);
 
     if (store.shelf.empty()) {
         label(L"Shelf", title.Get(), {8, (h - 46) / 2 - 36, w - 8, (h - 46) / 2 - 2}, c.primary);
@@ -859,14 +1046,26 @@ void Renderer::paintShelf(float w, float h, const DropStore& store, const PanelV
         return;
     }
 
+    bool hasAutoShelf = false;
+    for (const auto& entry : store.shelf) {
+        if (entry.origin == ItemOrigin::SystemCopy) { hasAutoShelf = true; break; }
+    }
+
     wchar_t countBuf[96]{};
     if (selCount > 0) {
+        iconButton({10, 46, 36, 70}, L"\uE711", {HitKind::ShelfCancelSelection, -1}, view);
         swprintf_s(countBuf, L"%zu/%zu sel", selCount, store.shelf.size());
+        label(countBuf, smallTrim.Get(), {42, 46, w - 108, 70}, c.primary);
     } else {
         swprintf_s(countBuf, L"%zu %s", store.shelf.size(),
                    store.shelf.size() == 1 ? L"item" : L"items");
+        const bool showFilter = hasAutoShelf || view.shelfFilter != OriginFilter::All;
+        label(countBuf, smallTrim.Get(), {12, 46, showFilter ? (w - 172) : (w - 108), 70}, c.secondary);
+        if (showFilter) {
+            button({w - 168, 46, w - 110, 70}, filterChipLabel(view.shelfFilter),
+                   {HitKind::ShelfCycleFilter, -1}, view, view.shelfFilter != OriginFilter::All);
+        }
     }
-    label(countBuf, smallTrim.Get(), {12, 46, w - 108, 70}, selCount > 0 ? c.primary : c.secondary);
     const bool allSelPinned = store.allSelectedShelfPinned();
     iconButton({w - 104, 46, w - 76, 70}, allSelPinned ? L"\uE77A" : L"\uE718",
                {HitKind::ShelfPinSelected, -1}, view, allSelPinned, selCount > 0);
@@ -874,6 +1073,7 @@ void Renderer::paintShelf(float w, float h, const DropStore& store, const PanelV
     iconButton({w - 38, 46, w - 10, 70}, L"\uE74D", {HitKind::ShelfClear, -1}, view);
 
     struct LayoutCard {
+        size_t storeIndex;
         float y;
         float height;
         const PreviewCacheItem* preview;
@@ -881,10 +1081,12 @@ void Renderer::paintShelf(float w, float h, const DropStore& store, const PanelV
     std::vector<LayoutCard> cards;
     cards.reserve(store.shelf.size());
     float totalH = 0.f;
-    for (const auto& entry : store.shelf) {
-        const auto* preview = getShelfPreview(entry);
-        const float cardH = (preview && preview->isVisualPreview && preview->bitmap) ? 152.f : 64.f;
-        cards.push_back({totalH, cardH, preview});
+    for (size_t i = 0; i < store.shelf.size(); ++i) {
+        const auto& entry = store.shelf[i];
+        if (!DropStore::matchesOriginFilter(entry.origin, view.shelfFilter)) continue;
+        const auto* preview = getShelfPreview(entry, hwnd);
+        const float cardH = (preview && preview->isVisualPreview && (preview->bitmap || preview->loading)) ? 152.f : 64.f;
+        cards.push_back({i, totalH, cardH, preview});
         totalH += cardH + 8.f;
     }
     if (totalH > 8.f) totalH -= 8.f;
@@ -895,13 +1097,19 @@ void Renderer::paintShelf(float w, float h, const DropStore& store, const PanelV
     maximumScroll = std::max(0.f, totalH - viewHeight);
     scroll = std::clamp(scroll, 0.f, maximumScroll);
 
+    if (cards.empty()) {
+        label(L"No matching items", caption.Get(), {16, listTop + 24, w - 16, listTop + 56}, c.secondary);
+        return;
+    }
+
     target->PushAxisAlignedClip({1, listTop - 2, w - 1, listBottom}, D2D1_ANTIALIAS_MODE_ALIASED);
-    for (size_t i = 0; i < store.shelf.size(); ++i) {
-        const float y = listTop + cards[i].y - scroll;
-        const float cardH = cards[i].height;
+    for (const auto& card : cards) {
+        const float y = listTop + card.y - scroll;
+        const float cardH = card.height;
         if (y + cardH < listTop) continue;
         if (y > listBottom) break;
 
+        const size_t i = card.storeIndex;
         const int idx = static_cast<int>(i);
         const auto& entry = store.shelf[i];
         const bool cardHovered = (view.contentHover.kind == HitKind::ShelfCard ||
@@ -916,38 +1124,49 @@ void Renderer::paintShelf(float w, float h, const DropStore& store, const PanelV
         target->FillRoundedRectangle(D2D1::RoundedRect(cardRect, 6, 6), brush.Get());
         brush->SetColor(D2D1::ColorF(entry.selected ? c.accent : (entry.pinned ? c.pinnedBorder : (cardHovered ? c.secondary : c.border))));
         target->DrawRoundedRectangle(D2D1::RoundedRect(cardRect, 6, 6), brush.Get(), (entry.selected || entry.pinned) ? 1.4f : 1.f);
+        // Origin indicator rail (left edge)
+        brush->SetColor(D2D1::ColorF(originRailColor(entry.origin, c), entry.origin == ItemOrigin::SystemCopy ? 0.95f : 0.65f));
+        target->FillRoundedRectangle(D2D1::RoundedRect({cardRect.left + 2.f, cardRect.top + 8.f, cardRect.left + 4.8f, cardRect.bottom - 8.f}, 1.4f, 1.4f),
+                                     brush.Get());
         pushZone(cardRect, HitKind::ShelfCard, idx);
 
         const std::wstring name = entry.effectiveName();
-        const auto* preview = cards[i].preview;
+        const auto* preview = card.preview;
         std::wstring subtitle = preview ? preview->subtitle : L"";
         if (entry.isRenamed()) {
             const std::wstring orig = entry.path.filename().wstring();
             subtitle = L"Dest: " + name + (orig.empty() ? L"" : (L" (from " + orig + L")"));
+        } else {
+            subtitle = std::wstring(originPrefix(entry.origin)) + (subtitle.empty() ? L"" : (L"  \u2022  " + subtitle));
         }
 
-        if (preview && preview->isVisualPreview && preview->bitmap) {
-            const D2D1_RECT_F thumbBox{16, y + 6, w - 16, y + 104};
+        if (preview && preview->isVisualPreview && (preview->bitmap || preview->loading)) {
+            const D2D1_RECT_F thumbBox{18, y + 6, w - 16, y + 104};
             brush->SetColor(D2D1::ColorF(c.surfaceAlt));
             target->FillRoundedRectangle(D2D1::RoundedRect(thumbBox, 5, 5), brush.Get());
-            const D2D1_RECT_F fit = fitAspect({thumbBox.left + 4, thumbBox.top + 4, thumbBox.right - 4, thumbBox.bottom - 4},
-                                              preview->bitmap->GetSize());
-            target->DrawBitmap(preview->bitmap.Get(), fit, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            if (preview->bitmap) {
+                const D2D1_RECT_F fit = fitAspect({thumbBox.left + 4, thumbBox.top + 4, thumbBox.right - 4, thumbBox.bottom - 4},
+                                                  preview->bitmap->GetSize());
+                target->DrawBitmap(preview->bitmap.Get(), fit, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            } else {
+                label(L"\uEB9F", icons.Get(), thumbBox, c.secondary);
+            }
 
-            const D2D1_RECT_F chkRect{22, y + 12, 40, y + 30};
+            const D2D1_RECT_F chkRect{24, y + 12, 42, y + 30};
             const bool chkHov = view.contentHover.kind == HitKind::ShelfToggleSelect && view.contentHover.index == idx;
             checkbox(chkRect, entry.selected, chkHov, HitKind::ShelfToggleSelect, idx, c);
 
-            const D2D1_RECT_F nameRect{16, y + 108, w - 16, y + 128};
+            const D2D1_RECT_F nameRect{18, y + 108, w - 16, y + 128};
             if (view.renamingShelfIndex == idx) activeRenameRect = nameRect;
             else label(name.c_str(), leftTrim.Get(), nameRect, entry.isRenamed() ? c.renamedTint : c.primary);
-            label(subtitle.c_str(), smallTrim.Get(), {16, y + 127, w - 16, y + 146}, c.secondary);
+            label(subtitle.c_str(), smallTrim.Get(), {18, y + 127, w - 16, y + 146},
+                  entry.origin == ItemOrigin::SystemCopy ? c.autoTint : c.secondary);
         } else {
-            const D2D1_RECT_F chkRect{16, y + 23, 34, y + 41};
+            const D2D1_RECT_F chkRect{18, y + 23, 36, y + 41};
             const bool chkHov = view.contentHover.kind == HitKind::ShelfToggleSelect && view.contentHover.index == idx;
             checkbox(chkRect, entry.selected, chkHov, HitKind::ShelfToggleSelect, idx, c);
 
-            const D2D1_RECT_F iconBox{40, y + 12, 80, y + 52};
+            const D2D1_RECT_F iconBox{42, y + 12, 82, y + 52};
             brush->SetColor(D2D1::ColorF(c.surfaceAlt));
             target->FillRoundedRectangle(D2D1::RoundedRect(iconBox, 5, 5), brush.Get());
             if (preview && preview->bitmap) {
@@ -958,10 +1177,11 @@ void Renderer::paintShelf(float w, float h, const DropStore& store, const PanelV
                 label(L"\uE8A5", icons.Get(), iconBox, c.secondary);
             }
 
-            const D2D1_RECT_F nameRect{88, y + 11, w - 88, y + 31};
-            if (view.renamingShelfIndex == idx) activeRenameRect = {88, y + 10, w - 16, y + 32};
+            const D2D1_RECT_F nameRect{90, y + 11, w - 88, y + 31};
+            if (view.renamingShelfIndex == idx) activeRenameRect = {90, y + 10, w - 16, y + 32};
             else label(name.c_str(), leftTrim.Get(), nameRect, entry.isRenamed() ? c.renamedTint : c.primary);
-            label(subtitle.c_str(), smallTrim.Get(), {88, y + 32, w - 16, y + 52}, c.secondary);
+            label(subtitle.c_str(), smallTrim.Get(), {90, y + 32, w - 16, y + 52},
+                  entry.origin == ItemOrigin::SystemCopy ? c.autoTint : c.secondary);
         }
 
         const D2D1_RECT_F pinRect = entry.pinned
@@ -998,6 +1218,7 @@ void Renderer::paintShelf(float w, float h, const DropStore& store, const PanelV
         }
     }
     target->PopAxisAlignedClip();
+    paintScrollbar(w, listTop, listBottom, scroll, maximumScroll, c);
 }
 
 void Renderer::paintClipboard(float w, float h, const DropStore& store, const PanelViewState& view,
@@ -1041,10 +1262,15 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
 
     const size_t selCount = store.selectedClipboardCount();
     const bool allSelPinned = store.allSelectedClipboardPinned();
+    bool hasAutoClip = false;
+    for (const auto& entry : store.clipboard) {
+        if (entry.origin == ItemOrigin::SystemCopy) { hasAutoClip = true; break; }
+    }
     wchar_t countBuf[64]{};
     if (selCount > 0) {
+        iconButton({10, 46, 36, 70}, L"\uE711", {HitKind::ClipboardCancelSelection, -1}, view);
         swprintf_s(countBuf, L"%zu/%zu", selCount, store.clipboard.size());
-        label(countBuf, smallTrim.Get(), {12, 46, w - 202, 70}, c.primary);
+        label(countBuf, smallTrim.Get(), {40, 46, w - 202, 70}, c.primary);
         iconButton({w - 200, 46, w - 172, 70}, L"\uE8C8", {HitKind::ClipboardCopySelected, -1}, view, true);
         iconButton({w - 168, 46, w - 140, 70}, L"\uE70B", {HitKind::ClipboardMoveToNotes, -1}, view);
         iconButton({w - 136, 46, w - 108, 70}, L"\uE74E", {HitKind::ClipboardSaveSelectedToFile, -1}, view);
@@ -1055,7 +1281,12 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
     } else {
         swprintf_s(countBuf, L"%zu %s", store.clipboard.size(),
                    store.clipboard.size() == 1 ? L"entry" : L"entries");
-        label(countBuf, smallTrim.Get(), {12, 46, w - 108, 70}, c.secondary);
+        const bool showFilter = hasAutoClip || view.clipboardFilter != OriginFilter::All;
+        label(countBuf, smallTrim.Get(), {12, 46, showFilter ? (w - 172) : (w - 108), 70}, c.secondary);
+        if (showFilter) {
+            button({w - 168, 46, w - 110, 70}, filterChipLabel(view.clipboardFilter),
+                   {HitKind::ClipboardCycleFilter, -1}, view, view.clipboardFilter != OriginFilter::All);
+        }
         iconButton({w - 104, 46, w - 76, 70}, L"\uE718", {HitKind::ClipboardPinSelected, -1}, view, false, false);
         iconButton({w - 71, 46, w - 43, 70}, L"\uE762", {HitKind::ClipboardInvert, -1}, view);
         iconButton({w - 38, 46, w - 10, 70}, L"\uE74D", {HitKind::ClipboardClear, -1}, view);
@@ -1067,17 +1298,31 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
         paintTextExportBar(w, 76.f, view);
         listTop = 114.f;
     }
+    std::vector<size_t> visibleIndices;
+    visibleIndices.reserve(store.clipboard.size());
+    for (size_t i = 0; i < store.clipboard.size(); ++i) {
+        if (DropStore::matchesOriginFilter(store.clipboard[i].origin, view.clipboardFilter)) {
+            visibleIndices.push_back(i);
+        }
+    }
+
     const float listBottom = h - (headerHintText(view).empty() ? 8.f : 32.f);
     const float viewHeight = std::max(1.f, listBottom - listTop);
     const float stride = 54.f;
-    maximumScroll = std::max(0.f, stride * static_cast<float>(store.clipboard.size()) - 6.f - viewHeight);
+    maximumScroll = std::max(0.f, stride * static_cast<float>(visibleIndices.size()) - 6.f - viewHeight);
     scroll = std::clamp(scroll, 0.f, maximumScroll);
 
+    if (visibleIndices.empty()) {
+        label(L"No matching entries", caption.Get(), {16, listTop + 24, w - 16, listTop + 56}, c.secondary);
+        return;
+    }
+
     target->PushAxisAlignedClip({1, listTop - 2, w - 1, listBottom}, D2D1_ANTIALIAS_MODE_ALIASED);
-    for (size_t i = 0; i < store.clipboard.size(); ++i) {
-        const float y = listTop + stride * static_cast<float>(i) - scroll;
+    for (size_t vi = 0; vi < visibleIndices.size(); ++vi) {
+        const float y = listTop + stride * static_cast<float>(vi) - scroll;
         if (y + 48.f < listTop) continue;
         if (y > listBottom) break;
+        const size_t i = visibleIndices[vi];
         const int idx = static_cast<int>(i);
         const auto& entry = store.clipboard[i];
         const bool cardHovered = (view.contentHover.kind == HitKind::ClipboardItem ||
@@ -1091,6 +1336,10 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
         target->FillRoundedRectangle(D2D1::RoundedRect(cardRect, 6, 6), brush.Get());
         brush->SetColor(D2D1::ColorF(entry.selected ? c.accent : (entry.pinned ? c.pinnedBorder : (cardHovered ? c.secondary : c.border))));
         target->DrawRoundedRectangle(D2D1::RoundedRect(cardRect, 6, 6), brush.Get(), (entry.selected || entry.pinned) ? 1.4f : 1.f);
+        // Origin indicator rail (left edge)
+        brush->SetColor(D2D1::ColorF(originRailColor(entry.origin, c), entry.origin == ItemOrigin::SystemCopy ? 0.95f : 0.65f));
+        target->FillRoundedRectangle(D2D1::RoundedRect({cardRect.left + 2.f, cardRect.top + 8.f, cardRect.left + 4.8f, cardRect.bottom - 8.f}, 1.4f, 1.4f),
+                                     brush.Get());
         pushZone(cardRect, HitKind::ClipboardItem, idx);
 
         const D2D1_RECT_F chkRect{18, y + 15, 36, y + 33};
@@ -1100,9 +1349,14 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
 
         const std::wstring preview = singleLineSnippet(entry.text);
         label(preview.c_str(), leftTrim.Get(), {44, y + 6, w - 90, y + 28}, c.primary);
-        wchar_t meta[48]{};
-        swprintf_s(meta, entry.pinned ? L"Pinned  \u2022  %zu chars" : L"%zu chars", entry.text.size());
-        label(meta, smallTrim.Get(), {44, y + 26, w - 90, y + 44}, c.secondary);
+        wchar_t meta[64]{};
+        if (entry.pinned) {
+            swprintf_s(meta, L"Pinned  \u2022  %s  \u2022  %zu chars", originPrefix(entry.origin), entry.text.size());
+        } else {
+            swprintf_s(meta, L"%s  \u2022  %zu chars", originPrefix(entry.origin), entry.text.size());
+        }
+        label(meta, smallTrim.Get(), {44, y + 26, w - 90, y + 44},
+              entry.origin == ItemOrigin::SystemCopy ? c.autoTint : c.secondary);
 
         const D2D1_RECT_F pinRect = entry.pinned
             ? D2D1_RECT_F{w - 34, y + 14, w - 14, y + 34}
@@ -1139,13 +1393,15 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
         }
     }
     target->PopAxisAlignedClip();
+    paintScrollbar(w, listTop, listBottom, scroll, maximumScroll, c);
 }
 
 void Renderer::paintNotes(float w, float h, const DropStore& store, const PanelViewState& view,
                           float&, float& maximumScroll) {
     const auto& c = view.colors;
     const bool hasText = !store.notes.empty();
-    label(L"Scratchpad", smallTrim.Get(), {12, 46, w - 144, 70}, c.secondary);
+    label(hasText ? L"Scratchpad" : L"Scratchpad  \u2022  Type or drop text",
+          smallTrim.Get(), {12, 46, w - 144, 70}, c.secondary);
     iconButton({w - 140, 46, w - 112, 70}, L"\uE77F", {HitKind::NotesMoveToClipboard, -1}, view, false, hasText);
     iconButton({w - 107, 46, w - 79, 70}, L"\uE74E", {HitKind::NotesSaveToFile, -1}, view, false, hasText);
     iconButton({w - 74, 46, w - 46, 70}, L"\uE8C8", {HitKind::NotesCopy, -1}, view, false, hasText);
@@ -1180,7 +1436,7 @@ void Renderer::paintPairs(float w, float h, const DropStore& store, const PanelV
 
     const float listBottom = h - (headerHintText(view).empty() ? 8.f : 32.f);
 
-    const auto monitors = enumerateMonitors();
+    const auto& monitors = view.monitors;
     auto monLabelFor = [&](const WindowTarget& wt) -> std::wstring {
         if (!wt.monitorDevice.empty()) {
             for (size_t mi = 0; mi < monitors.size(); ++mi) {
@@ -1282,12 +1538,13 @@ void Renderer::paintPairs(float w, float h, const DropStore& store, const PanelV
             label(lw.target.title.c_str(), smallTrim.Get(), {50, y + 22, w - 18, y + 40}, c.secondary);
         }
         target->PopAxisAlignedClip();
+        paintScrollbar(w, listTop, listBottom, scroll, maximumScroll, c);
         return;
     }
 
     if (store.pairs.empty()) {
         label(L"No saved window pairs", title.Get(), {12, h / 2 - 20, w - 12, h / 2 + 12}, c.primary);
-        label(L"Click 'Capture Top 2' to store your active pair,\nor '+ Pick Pair' to choose any two windows.",
+        label(L"Click 'Top 2' to store your active pair,\nor 'Pick Pair' to choose any two windows.",
               caption.Get(), {16, h / 2 + 12, w - 16, h / 2 + 64}, c.secondary);
         return;
     }
@@ -1296,17 +1553,19 @@ void Renderer::paintPairs(float w, float h, const DropStore& store, const PanelV
     const bool allSelPinned = store.allSelectedPairsPinned();
     wchar_t countBuf[64]{};
     if (selCount > 0) {
+        iconButton({10, 80, 36, 104}, L"\uE711", {HitKind::PairsCancelSelection, -1}, view);
         swprintf_s(countBuf, L"%zu/%zu sel", selCount, store.pairs.size());
+        label(countBuf, smallTrim.Get(), {42, 80, w - 108, 104}, c.primary);
     } else {
         swprintf_s(countBuf, L"%zu %s", store.pairs.size(), store.pairs.size() == 1 ? L"pair" : L"pairs");
+        label(countBuf, smallTrim.Get(), {12, 80, w - 108, 104}, c.secondary);
     }
-    label(countBuf, smallTrim.Get(), {12, 80, w - 108, 104}, selCount > 0 ? c.primary : c.secondary);
     iconButton({w - 104, 80, w - 76, 104}, allSelPinned ? L"\uE77A" : L"\uE718",
                {HitKind::PairsPinSelected, -1}, view, allSelPinned, selCount > 0);
     iconButton({w - 71, 80, w - 43, 104}, L"\uE762", {HitKind::PairsInvert, -1}, view);
     iconButton({w - 38, 80, w - 10, 104}, L"\uE74D", {HitKind::PairsClear, -1}, view);
 
-    const auto live = enumerateOpenWindows();
+    const auto& live = view.liveWindowsCache;
     const float listTop = 110.f;
     const float viewHeight = std::max(1.f, listBottom - listTop);
     const float stride = 96.f;
@@ -1410,6 +1669,7 @@ void Renderer::paintPairs(float w, float h, const DropStore& store, const PanelV
                  HitKind::PairsCardRightMonitor, HitKind::PairsCardRightZone);
     }
     target->PopAxisAlignedClip();
+    paintScrollbar(w, listTop, listBottom, scroll, maximumScroll, c);
 }
 
 void Renderer::paint(HWND hwnd, UINT dpi, const PanelViewState& view, const DropStore& store,
@@ -1419,8 +1679,15 @@ void Renderer::paint(HWND hwnd, UINT dpi, const PanelViewState& view, const Drop
     const auto pixels = D2D1::SizeU(static_cast<UINT32>(r.right), static_cast<UINT32>(r.bottom));
     if (!pixels.width || !pixels.height) return;
     if (!target) {
-        if (FAILED(factory->CreateHwndRenderTarget(D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE),
-                D2D1::HwndRenderTargetProperties(hwnd, pixels), &target))) return;
+        HRESULT hr = factory->CreateHwndRenderTarget(
+            D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT),
+            D2D1::HwndRenderTargetProperties(hwnd, pixels), &target);
+        if (FAILED(hr)) {
+            hr = factory->CreateHwndRenderTarget(
+                D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE),
+                D2D1::HwndRenderTargetProperties(hwnd, pixels), &target);
+        }
+        if (FAILED(hr)) return;
         if (FAILED(target->CreateSolidColorBrush(D2D1::ColorF(view.colors.primary), &brush))) {
             discard(); return;
         }
@@ -1475,6 +1742,20 @@ void Renderer::paint(HWND hwnd, UINT dpi, const PanelViewState& view, const Drop
             ? c.accent
             : (isTabHover ? c.primary : c.secondary);
         label(hi.glyph, icons.Get(), {hi.x, 0, hi.x + 36, 40}, tint);
+        size_t badgeCount = 0;
+        if (hi.id == 0) badgeCount = store.shelf.size();
+        else if (hi.id == 1) badgeCount = store.clipboard.size();
+        else if (hi.id == 3) badgeCount = store.pairs.size();
+        if (badgeCount > 0) {
+            wchar_t bBuf[8]{};
+            if (badgeCount > 99) swprintf_s(bBuf, L"99+");
+            else swprintf_s(bBuf, L"%zu", badgeCount);
+            const float bw = badgeCount > 9 ? 18.f : 13.f;
+            const D2D1_RECT_F badgeRect{hi.x + 34.f - bw, 4.f, hi.x + 34.f, 16.f};
+            color(isActiveTab ? c.accent : c.surfaceAlt);
+            target->FillRoundedRectangle(D2D1::RoundedRect(badgeRect, 5.f, 5.f), brush.Get());
+            label(bBuf, badgeFont.Get(), badgeRect, isActiveTab ? c.onAccent : c.secondary);
+        }
         if (isActiveTab) {
             color(c.accent);
             target->FillRectangle({hi.x + 11, 37, hi.x + 25, 39}, brush.Get());
@@ -1487,7 +1768,7 @@ void Renderer::paint(HWND hwnd, UINT dpi, const PanelViewState& view, const Drop
     } else {
         switch (view.tab) {
         case Tab::Shelf:
-            paintShelf(w, h, store, view, scroll, maximumScroll);
+            paintShelf(hwnd, w, h, store, view, scroll, maximumScroll);
             break;
         case Tab::Clipboard:
             paintClipboard(w, h, store, view, scroll, maximumScroll);

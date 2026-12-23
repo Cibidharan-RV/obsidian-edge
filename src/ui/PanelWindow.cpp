@@ -5,13 +5,24 @@
 #include <shellapi.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <uxtheme.h>
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdlib>
+#include <memory>
 
 namespace {
-constexpr UINT_PTR motion = 1, collapse = 2, dragSwitch = 3, statusClear = 4, notesSave = 5;
+constexpr UINT_PTR motion = 1, collapse = 2, dragSwitch = 3, statusClear = 4, notesSave = 5, pairsRefresh = 6;
+constexpr DWORD kDwmBorderColorAttr = 34;
+
+OriginFilter nextOriginFilter(OriginFilter f) {
+    switch (f) {
+    case OriginFilter::All: return OriginFilter::Manual;
+    case OriginFilter::Manual: return OriginFilter::Auto;
+    case OriginFilter::Auto: default: return OriginFilter::All;
+    }
+}
 
 COLORREF toColorRef(UINT32 rgb) {
     return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
@@ -66,17 +77,83 @@ bool PanelWindow::create(HWND owner, DropStore& items) {
     hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
         L"EdgeShelf", WS_POPUP, 0, 0, 1, 1, owner, nullptr, wc.hInstance, this);
     if (!hwnd) return false;
-    const BOOL dark = view.colors.dark ? TRUE : FALSE;
     const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
-    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
+    applyWindowChrome();
     refreshThemeBrush();
     return SUCCEEDED(RegisterPanelDropTarget(hwnd, owner, items));
+}
+
+void PanelWindow::applyWindowChrome() {
+    if (!hwnd) return;
+    const BOOL dark = view.colors.dark ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    const COLORREF borderRef = toColorRef(view.colors.border);
+    DwmSetWindowAttribute(hwnd, kDwmBorderColorAttr, &borderRef, sizeof(borderRef));
+}
+
+void PanelWindow::applyEditTheme(HWND edit, bool multiline) const {
+    if (!edit) return;
+    SetWindowTheme(edit, view.colors.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+    if (multiline) {
+        const int pad = MulDiv(6, static_cast<int>(dpi), 96);
+        SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(pad, pad));
+    }
+    InvalidateRect(edit, nullptr, TRUE);
 }
 
 void PanelWindow::refreshThemeBrush() {
     if (editBgBrush) DeleteObject(editBgBrush);
     editBgBrush = CreateSolidBrush(toColorRef(view.colors.surfaceAlt));
+}
+
+void PanelWindow::refreshPairsCache() {
+    view.monitors = enumerateMonitors();
+    view.liveWindowsCache = enumerateOpenWindows();
+    if (view.picker.active) view.picker.liveWindows = view.liveWindowsCache;
+}
+
+void PanelWindow::notifyShelfCountChanged() {
+    if (ownerHwnd && store) {
+        PostMessageW(ownerHwnd, PanelShelfCountChanged, static_cast<WPARAM>(store->shelf.size()), 0);
+    }
+}
+
+bool PanelWindow::isOnResizeEdge(int clientX) const {
+    if (!hwnd || !opened || position < 1.0) return false;
+    RECT r{};
+    GetClientRect(hwnd, &r);
+    const int grip = std::max(5, MulDiv(6, static_cast<int>(dpi), 96));
+    return left ? (clientX >= r.right - grip) : (clientX <= grip);
+}
+
+void PanelWindow::startAsyncZip(std::vector<ZipSourceItem> items) {
+    if (items.empty() || view.zipBusy || !hwnd) return;
+    view.zipBusy = true;
+    view.dragOverZip = false;
+    setStatus(L"Creating .zip archive...");
+
+    struct ZipJob {
+        HWND targetHwnd;
+        std::vector<ZipSourceItem> items;
+    };
+    auto* job = new ZipJob{hwnd, std::move(items)};
+    const BOOL ok = TrySubmitThreadpoolCallback(
+        [](PTP_CALLBACK_INSTANCE, PVOID ctx) {
+            std::unique_ptr<ZipJob> j(static_cast<ZipJob*>(ctx));
+            auto zipPath = makeUniqueTempZipPath(j->items);
+            if (!zipPath.empty() && !createZipArchive(j->items, zipPath)) zipPath.clear();
+            auto* result = new std::filesystem::path(std::move(zipPath));
+            if (!PostMessageW(j->targetHwnd, PanelZipCompleted, 0, reinterpret_cast<LPARAM>(result))) {
+                delete result;
+            }
+        },
+        job, nullptr);
+    if (!ok) {
+        delete job;
+        view.zipBusy = false;
+        setStatus(L"Could not start zip task");
+    }
 }
 
 void PanelWindow::updateActivationMode() {
@@ -104,12 +181,11 @@ void PanelWindow::syncAppearance(ThemeMode mode, ColorPalette palette, std::wstr
     view.hotkeyLabel = std::move(hotkeyLabel);
     refreshThemeBrush();
     if (hwnd) {
-        const BOOL dark = view.colors.dark ? TRUE : FALSE;
-        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
-        if (clipViewEdit) InvalidateRect(clipViewEdit, nullptr, TRUE);
-        if (notesEdit) InvalidateRect(notesEdit, nullptr, TRUE);
-        if (renameEdit) InvalidateRect(renameEdit, nullptr, TRUE);
-        if (textExportEdit) InvalidateRect(textExportEdit, nullptr, TRUE);
+        applyWindowChrome();
+        applyEditTheme(clipViewEdit, true);
+        applyEditTheme(notesEdit, true);
+        applyEditTheme(renameEdit, false);
+        applyEditTheme(textExportEdit, false);
         if (opened || position > 0) InvalidateRect(hwnd, nullptr, FALSE);
     }
 }
@@ -123,6 +199,17 @@ void PanelWindow::syncKeepAwake(bool active, AwakeMode mode) {
     view.keepAwake = active;
     view.awakeMode = mode;
     if (opened || position > 0) InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void PanelWindow::syncPanelOptions(int widthDip, bool hoverToOpen) {
+    view.panelWidthDip = std::clamp(widthDip, 280, 520);
+    view.hoverToOpen = hoverToOpen;
+    if (opened || position > 0) {
+        place();
+        if (clipViewEdit) layoutClipboardViewer();
+        if (notesEdit) layoutNotesEditor();
+        if (textExportEdit) layoutTextExportEdit();
+    }
 }
 
 void PanelWindow::dragHoverChanged(bool active, Tab destination) {
@@ -178,11 +265,13 @@ void PanelWindow::showDroppedItem(DragContent content, bool fromZipDrop) {
         view.tab = Tab::Shelf;
         scroll = 0.f;
     }
+    notifyShelfCountChanged();
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 void PanelWindow::refresh() {
     if (notesEdit && view.tab == Tab::Notes && !view.dockOverlayOpen) syncNotesEditorText();
+    notifyShelfCountChanged();
     if (opened || position > 0) InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -193,13 +282,20 @@ void PanelWindow::switchTab(Tab next) {
     finishHotkeyRecording(true);
     view.openDropdown = SettingsDropdown::None;
     view.dockOverlayOpen = false;
+    lastSelectAnchor = -1;
     if (next != Tab::Notes) finishNotesEditor(true);
     if (view.tab != next) {
         view.tab = next;
         scroll = 0.f;
         view.contentHover = {};
-        if (next != Tab::Pairs) view.picker.active = false;
-        else if (view.picker.active) view.picker.liveWindows = enumerateOpenWindows();
+        if (next != Tab::Pairs) {
+            view.picker.active = false;
+            KillTimer(hwnd, pairsRefresh);
+        }
+    }
+    if (next == Tab::Pairs) {
+        refreshPairsCache();
+        if (opened) SetTimer(hwnd, pairsRefresh, 1500, nullptr);
     }
     if (next == Tab::Notes && opened) ensureNotesEditor();
 }
@@ -373,6 +469,7 @@ void PanelWindow::beginClipboardView(int index) {
         FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     if (clipViewFont) SendMessageW(clipViewEdit, WM_SETFONT, reinterpret_cast<WPARAM>(clipViewFont), TRUE);
+    applyEditTheme(clipViewEdit, true);
 
     SetForegroundWindow(hwnd);
     SetFocus(clipViewEdit);
@@ -443,6 +540,7 @@ void PanelWindow::ensureNotesEditor() {
             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     }
     if (clipViewFont) SendMessageW(notesEdit, WM_SETFONT, reinterpret_cast<WPARAM>(clipViewFont), TRUE);
+    applyEditTheme(notesEdit, true);
     if (ownerHwnd) RegisterPanelChildDropTarget(notesEdit, hwnd, ownerHwnd, *store);
 }
 
@@ -597,7 +695,10 @@ void PanelWindow::finishTextExport(bool commit) {
     InvalidateRect(hwnd, nullptr, FALSE);
     if (clipViewEdit) layoutClipboardViewer();
     if (notesEdit) layoutNotesEditor();
-    if (commit) setStatus(ok ? (L"Saved to Shelf: " + savedName) : L"Could not save text file");
+    if (commit) {
+        if (ok) notifyShelfCountChanged();
+        setStatus(ok ? (L"Saved to Shelf: " + savedName) : L"Could not save text file");
+    }
 }
 
 LRESULT CALLBACK PanelWindow::multilineEditProcedure(HWND edit, UINT msg, WPARAM wp, LPARAM lp) {
@@ -698,7 +799,7 @@ void PanelWindow::layout(RECT area, UINT scale, bool dockLeft) {
 
 void PanelWindow::place() {
     const int inset = MulDiv(10, dpi, 96);
-    const int w = std::clamp<int>(MulDiv(320, dpi, 96), 1, std::max<int>(1, work.right - work.left - 2 * inset));
+    const int w = std::clamp<int>(MulDiv(view.panelWidthDip, dpi, 96), 1, std::max<int>(1, work.right - work.left - 2 * inset));
     const int h = MulDiv(work.bottom - work.top, 68, 100);
     const int delta = static_cast<int>(std::lround(position * (w + inset)));
     const int x = left ? work.left - w + delta : work.right - delta;
@@ -715,6 +816,7 @@ void PanelWindow::place() {
 void PanelWindow::setOpen(bool value) {
     if (value == opened) return;
     if (!value) {
+        KillTimer(hwnd, pairsRefresh);
         finishRename(true);
         finishTextExport(false);
         finishNotesEditor(true);
@@ -723,7 +825,7 @@ void PanelWindow::setOpen(bool value) {
         view.openDropdown = SettingsDropdown::None;
     }
     if (value && !renderer.initialize()) {
-        renderer = Renderer{};
+        renderer.discard();
         MessageBoxW(hwnd, L"Could not initialize the panel renderer.", L"EdgeShelf", MB_ICONERROR);
         return;
     }
@@ -732,6 +834,10 @@ void PanelWindow::setOpen(bool value) {
     start = position;
     started = GetTickCount64();
     if (value) {
+        if (view.tab == Tab::Pairs) {
+            refreshPairsCache();
+            SetTimer(hwnd, pairsRefresh, 1500, nullptr);
+        }
         place();
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
@@ -750,7 +856,7 @@ void PanelWindow::frame() {
         KillTimer(hwnd, motion);
         if (!opened) {
             ShowWindow(hwnd, SW_HIDE);
-            renderer = Renderer{};
+            if (store) renderer.pruneUnusedPreviews(*store);
             view.headerHover = -1;
             view.contentHover = {};
             view.dragTabCandidate = -1;
@@ -759,6 +865,7 @@ void PanelWindow::frame() {
             pressedHit = {};
             pendingDragIndex = -1;
             pendingDragKind = HitKind::None;
+            resizingPanel = false;
         } else {
             if (view.tab == Tab::Notes && !view.dockOverlayOpen) ensureNotesEditor();
             checkLeave();
@@ -877,7 +984,84 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
             }
             return 0;
         }
+        if (m == WM_KEYDOWN && !renameEdit && !textExportEdit && !clipViewEdit && (!notesEdit || GetFocus() != notesEdit)) {
+            if (p == VK_ESCAPE) {
+                if (view.openDropdown != SettingsDropdown::None) {
+                    view.openDropdown = SettingsDropdown::None;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (store) {
+                    if (view.tab == Tab::Shelf && store->selectedShelfCount() > 0) {
+                        store->clearShelfSelection();
+                        setStatus(L"Selection cleared");
+                        return 0;
+                    }
+                    if (view.tab == Tab::Clipboard && store->selectedClipboardCount() > 0) {
+                        store->clearClipboardSelection();
+                        setStatus(L"Selection cleared");
+                        return 0;
+                    }
+                    if (view.tab == Tab::Pairs && store->selectedPairCount() > 0) {
+                        store->clearPairSelection();
+                        setStatus(L"Selection cleared");
+                        return 0;
+                    }
+                }
+            }
+            if (p == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) && store && !view.dockOverlayOpen) {
+                if (view.tab == Tab::Shelf) store->selectAllShelf(view.shelfFilter);
+                else if (view.tab == Tab::Clipboard) store->selectAllClipboard(view.clipboardFilter);
+                else if (view.tab == Tab::Pairs) store->selectAllPairs();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
         break;
+    case WM_SETCURSOR:
+        if (LOWORD(l) == HTCLIENT && !draggingOut) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            if (resizingPanel || isOnResizeEdge(pt.x)) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                return TRUE;
+            }
+        }
+        break;
+    case PanelPreviewReady:
+        renderer.consumeReadyPreviews();
+        if (opened || position > 0) InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case PanelZipCompleted: {
+        std::unique_ptr<std::filesystem::path> zipPath(reinterpret_cast<std::filesystem::path*>(l));
+        view.zipBusy = false;
+        if (store && zipPath && !zipPath->empty()) {
+            auto pos = std::find_if(store->shelf.begin(), store->shelf.end(), [](const ShelfEntry& e) { return !e.pinned; });
+            store->shelf.insert(pos, ShelfEntry{*zipPath, true, zipPath->filename().wstring(), false, false, 0, ItemOrigin::Generated});
+            view.tab = Tab::Shelf;
+            scroll = 0.f;
+            notifyShelfCountChanged();
+            setStatus(L"Zipped to " + zipPath->filename().wstring());
+        } else {
+            setStatus(L"Could not create zip archive");
+        }
+        return 0;
+    }
+    case PanelZipExternalPaths: {
+        std::unique_ptr<std::vector<std::wstring>> paths(reinterpret_cast<std::vector<std::wstring>*>(l));
+        if (paths && !paths->empty()) {
+            std::vector<ZipSourceItem> zipItems;
+            zipItems.reserve(paths->size());
+            for (const auto& pStr : *paths) {
+                std::filesystem::path fsPath(pStr);
+                zipItems.push_back({fsPath, fsPath.filename().wstring()});
+            }
+            view.tab = Tab::Shelf;
+            startAsyncZip(std::move(zipItems));
+        }
+        return 0;
+    }
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
@@ -892,22 +1076,13 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
     case PanelQueryDraggingOut:
         return (draggingOut ? 1 : 0) | (draggingOutShelf ? 2 : 0) | (draggingOutClipboard ? 4 : 0);
     case PanelZipDraggedItems: {
-        if (!store || activeDragItems.empty()) return 0;
+        if (!store || activeDragItems.empty() || view.zipBusy) return 0;
         std::vector<ZipSourceItem> zipItems;
         zipItems.reserve(activeDragItems.size());
         for (const auto& item : activeDragItems) {
             zipItems.push_back({item.path, item.destinationName});
         }
-        const auto zipPath = makeUniqueTempZipPath(zipItems);
-        if (zipPath.empty() || !createZipArchive(zipItems, zipPath)) {
-            setStatus(L"Could not create zip archive");
-            return 0;
-        }
-        auto pos = std::find_if(store->shelf.begin(), store->shelf.end(), [](const ShelfEntry& e) { return !e.pinned; });
-        store->shelf.insert(pos, ShelfEntry{zipPath, true, zipPath.filename().wstring(), false});
-        scroll = 0.f;
-        view.dragOverZip = false;
-        setStatus(L"Zipped to " + zipPath.filename().wstring());
+        startAsyncZip(std::move(zipItems));
         return 1;
     }
     case PanelMoveDraggedClipboardToNotes: {
@@ -1005,6 +1180,14 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
             KillTimer(hwnd, notesSave);
             if (notesEdit && store) store->setNotes(readEditText(notesEdit));
         }
+        if (p == pairsRefresh) {
+            if (opened && view.tab == Tab::Pairs && !view.dockOverlayOpen) {
+                refreshPairsCache();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else {
+                KillTimer(hwnd, pairsRefresh);
+            }
+        }
         return 0;
     case WM_MOUSEWHEEL:
         finishRename(true);
@@ -1014,6 +1197,21 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
         return 0;
     case WM_MOUSEMOVE: {
         KillTimer(hwnd, collapse);
+        if (resizingPanel) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            const int deltaPx = left ? (pt.x - resizeStartScreenX) : (resizeStartScreenX - pt.x);
+            const int deltaDip = MulDiv(deltaPx, 96, static_cast<int>(dpi));
+            const int nextW = std::clamp(resizeStartWidthDip + deltaDip, 280, 520);
+            if (nextW != view.panelWidthDip) {
+                view.panelWidthDip = nextW;
+                place();
+                if (clipViewEdit) layoutClipboardViewer();
+                if (notesEdit) layoutNotesEditor();
+                if (textExportEdit) layoutTextExportEdit();
+            }
+            return 0;
+        }
         if (!tracking) {
             TRACKMOUSEEVENT e{sizeof(e), TME_LEAVE, hwnd, 0};
             tracking = TrackMouseEvent(&e) != FALSE;
@@ -1093,8 +1291,17 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
         checkLeave();
         return 0;
     case WM_LBUTTONDOWN: {
-        const HitResult hit = hitAt(l);
         if (renameEdit) finishRename(true);
+        if (isOnResizeEdge(GET_X_LPARAM(l)) && !view.recordingHotkey) {
+            resizingPanel = true;
+            POINT pt{};
+            GetCursorPos(&pt);
+            resizeStartScreenX = pt.x;
+            resizeStartWidthDip = view.panelWidthDip;
+            SetCapture(hwnd);
+            return 0;
+        }
+        const HitResult hit = hitAt(l);
         if (view.recordingHotkey && hit.kind != HitKind::SettingsHotkeyRecord) finishHotkeyRecording(true);
         pressedHit = hit;
         if ((hit.kind == HitKind::ShelfCard || hit.kind == HitKind::ClipboardItem) && hit.index >= 0) {
@@ -1119,6 +1326,12 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
     }
     case WM_LBUTTONUP: {
         if (GetCapture() == hwnd) ReleaseCapture();
+        if (resizingPanel) {
+            resizingPanel = false;
+            if (ownerHwnd) SendMessageW(ownerHwnd, PanelWidthChanged, static_cast<WPARAM>(view.panelWidthDip), 0);
+            setStatus(L"Panel width: " + std::to_wstring(view.panelWidthDip) + L" px");
+            return 0;
+        }
         pendingDragIndex = -1;
         pendingDragKind = HitKind::None;
         const HitResult hit = hitAt(l);
@@ -1167,6 +1380,24 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
             case HitKind::SettingsDropdownMonitor:
                 view.monitors = enumerateMonitors();
                 view.openDropdown = (view.openDropdown == SettingsDropdown::Monitor) ? SettingsDropdown::None : SettingsDropdown::Monitor;
+                break;
+            case HitKind::SettingsDropdownWidth:
+                view.openDropdown = (view.openDropdown == SettingsDropdown::Width) ? SettingsDropdown::None : SettingsDropdown::Width;
+                break;
+            case HitKind::SettingsWidthPreset:
+                view.openDropdown = SettingsDropdown::None;
+                if (hit.index >= 280 && hit.index <= 520) {
+                    view.panelWidthDip = hit.index;
+                    place();
+                    if (ownerHwnd) SendMessageW(ownerHwnd, PanelWidthChanged, static_cast<WPARAM>(view.panelWidthDip), 0);
+                    setStatus(L"Panel width: " + std::to_wstring(view.panelWidthDip) + L" px");
+                }
+                break;
+            case HitKind::SettingsHoverOpenToggle:
+                view.openDropdown = SettingsDropdown::None;
+                view.hoverToOpen = !view.hoverToOpen;
+                if (ownerHwnd) SendMessageW(ownerHwnd, PanelHoverOpenChanged, view.hoverToOpen ? 1 : 0, 0);
+                setStatus(view.hoverToOpen ? L"Hover edge to open: ON" : L"Hover edge to open: OFF");
                 break;
             case HitKind::SettingsDropdownTheme:
                 view.openDropdown = (view.openDropdown == SettingsDropdown::Theme) ? SettingsDropdown::None : SettingsDropdown::Theme;
@@ -1280,11 +1511,32 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 break;
             case HitKind::ShelfCard:
                 if (hit.index >= 0 && (GetKeyState(VK_CONTROL) & 0x8000)) {
-                    store->toggleShelfSelection(static_cast<size_t>(hit.index));
+                    if ((GetKeyState(VK_SHIFT) & 0x8000) && lastSelectAnchor >= 0) {
+                        store->selectShelfRange(static_cast<size_t>(lastSelectAnchor), static_cast<size_t>(hit.index), view.shelfFilter);
+                    } else {
+                        store->toggleShelfSelection(static_cast<size_t>(hit.index));
+                    }
+                    lastSelectAnchor = hit.index;
                 }
                 break;
             case HitKind::ShelfToggleSelect:
-                if (hit.index >= 0) store->toggleShelfSelection(static_cast<size_t>(hit.index));
+                if (hit.index >= 0) {
+                    if ((GetKeyState(VK_SHIFT) & 0x8000) && lastSelectAnchor >= 0) {
+                        store->selectShelfRange(static_cast<size_t>(lastSelectAnchor), static_cast<size_t>(hit.index), view.shelfFilter);
+                    } else {
+                        store->toggleShelfSelection(static_cast<size_t>(hit.index));
+                    }
+                    lastSelectAnchor = hit.index;
+                }
+                break;
+            case HitKind::ShelfCancelSelection:
+                store->clearShelfSelection();
+                lastSelectAnchor = -1;
+                setStatus(L"Selection cleared");
+                break;
+            case HitKind::ShelfCycleFilter:
+                view.shelfFilter = nextOriginFilter(view.shelfFilter);
+                scroll = 0.f;
                 break;
             case HitKind::ShelfPinItem:
                 if (hit.index >= 0 && store->toggleShelfPin(static_cast<size_t>(hit.index))) {
@@ -1308,17 +1560,29 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 if (hit.index >= 0) {
                     store->removeShelfItem(static_cast<size_t>(hit.index));
                     renderer.pruneUnusedPreviews(*store);
+                    notifyShelfCountChanged();
                 }
                 break;
             case HitKind::ShelfInvert:
-                store->invertShelfSelection();
+                store->invertShelfSelection(view.shelfFilter);
                 break;
             case HitKind::ShelfClear:
-                store->clearShelf();
-                renderer.pruneUnusedPreviews(*store);
-                scroll = 0.f;
+                if (store->selectedShelfCount() > 0) {
+                    const size_t removed = store->removeSelectedShelf();
+                    renderer.pruneUnusedPreviews(*store);
+                    notifyShelfCountChanged();
+                    setStatus(removed > 0 ? (L"Removed " + std::to_wstring(removed) + L" selected")
+                                          : L"Selected items are pinned");
+                } else {
+                    store->clearShelf(view.shelfFilter);
+                    renderer.pruneUnusedPreviews(*store);
+                    notifyShelfCountChanged();
+                    scroll = 0.f;
+                    setStatus(view.shelfFilter == OriginFilter::Auto ? L"Cleared auto-captured files" : L"Cleared Shelf");
+                }
                 break;
             case HitKind::ShelfZip: {
+                if (view.zipBusy) break;
                 std::vector<ZipSourceItem> zipItems;
                 for (const auto& entry : store->shelf) {
                     if (entry.selected) zipItems.push_back({entry.path, entry.effectiveName()});
@@ -1326,24 +1590,19 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 if (zipItems.empty()) {
                     setStatus(L"Select items or drop files onto Zip");
                 } else {
-                    const auto zipPath = makeUniqueTempZipPath(zipItems);
-                    if (!zipPath.empty() && createZipArchive(zipItems, zipPath)) {
-                        auto pos = std::find_if(store->shelf.begin(), store->shelf.end(),
-                            [](const ShelfEntry& e) { return !e.pinned; });
-                        store->shelf.insert(pos,
-                            ShelfEntry{zipPath, true, zipPath.filename().wstring(), false});
-                        scroll = 0.f;
-                        setStatus(L"Zipped to " + zipPath.filename().wstring());
-                    } else {
-                        setStatus(L"Could not create zip archive");
-                    }
+                    startAsyncZip(std::move(zipItems));
                 }
                 break;
             }
             case HitKind::ClipboardItem:
                 if (hit.index >= 0 && static_cast<size_t>(hit.index) < store->clipboard.size()) {
                     if (GetKeyState(VK_CONTROL) & 0x8000) {
-                        store->toggleClipboardSelection(static_cast<size_t>(hit.index));
+                        if ((GetKeyState(VK_SHIFT) & 0x8000) && lastSelectAnchor >= 0) {
+                            store->selectClipboardRange(static_cast<size_t>(lastSelectAnchor), static_cast<size_t>(hit.index), view.clipboardFilter);
+                        } else {
+                            store->toggleClipboardSelection(static_cast<size_t>(hit.index));
+                        }
+                        lastSelectAnchor = hit.index;
                     } else {
                         pressedHit = {};
                         beginClipboardView(hit.index);
@@ -1403,7 +1662,23 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 beginTextExport(TextExportSource::ClipboardSelected, -1);
                 return 0;
             case HitKind::ClipboardToggleSelect:
-                if (hit.index >= 0) store->toggleClipboardSelection(static_cast<size_t>(hit.index));
+                if (hit.index >= 0) {
+                    if ((GetKeyState(VK_SHIFT) & 0x8000) && lastSelectAnchor >= 0) {
+                        store->selectClipboardRange(static_cast<size_t>(lastSelectAnchor), static_cast<size_t>(hit.index), view.clipboardFilter);
+                    } else {
+                        store->toggleClipboardSelection(static_cast<size_t>(hit.index));
+                    }
+                    lastSelectAnchor = hit.index;
+                }
+                break;
+            case HitKind::ClipboardCancelSelection:
+                store->clearClipboardSelection();
+                lastSelectAnchor = -1;
+                setStatus(L"Selection cleared");
+                break;
+            case HitKind::ClipboardCycleFilter:
+                view.clipboardFilter = nextOriginFilter(view.clipboardFilter);
+                scroll = 0.f;
                 break;
             case HitKind::ClipboardPinItem:
                 if (hit.index >= 0 && store->toggleClipboardPin(static_cast<size_t>(hit.index))) {
@@ -1430,7 +1705,7 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 break;
             }
             case HitKind::ClipboardInvert:
-                store->invertClipboardSelection();
+                store->invertClipboardSelection(view.clipboardFilter);
                 break;
             case HitKind::ClipboardRemove:
                 if (hit.index >= 0) {
@@ -1440,8 +1715,15 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 break;
             case HitKind::ClipboardClear:
                 finishTextExport(false);
-                store->clearClipboard();
-                scroll = 0.f;
+                if (store->selectedClipboardCount() > 0) {
+                    const size_t removed = store->removeSelectedClipboard();
+                    setStatus(removed > 0 ? (L"Removed " + std::to_wstring(removed) + L" selected")
+                                          : L"Selected entries are pinned");
+                } else {
+                    store->clearClipboard(view.clipboardFilter);
+                    scroll = 0.f;
+                    setStatus(view.clipboardFilter == OriginFilter::Auto ? L"Cleared auto-captured entries" : L"Cleared Clipboard");
+                }
                 break;
             case HitKind::NotesMoveToClipboard:
                 if (notesEdit) store->setNotes(readEditText(notesEdit));
@@ -1482,6 +1764,7 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 if (captureTopWindowPair(pair)) {
                     store->addPair(std::move(pair));
                     view.picker.active = false;
+                    refreshPairsCache();
                     scroll = 0.f;
                     setStatus(L"Saved top 2 windows as pair");
                 } else {
@@ -1496,7 +1779,7 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 view.picker.hasRight = false;
                 view.picker.left = {};
                 view.picker.right = {};
-                view.picker.liveWindows = enumerateOpenWindows();
+                refreshPairsCache();
                 scroll = 0.f;
                 break;
             case HitKind::PairsPickCancel:
@@ -1510,13 +1793,13 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 view.picker.selectingRight = true;
                 break;
             case HitKind::PairsPickLeftMonitor:
-                cycleTargetMonitor(view.picker.left, enumerateMonitors());
+                cycleTargetMonitor(view.picker.left, view.monitors);
                 break;
             case HitKind::PairsPickLeftZone:
                 cycleTargetZone(view.picker.left);
                 break;
             case HitKind::PairsPickRightMonitor:
-                cycleTargetMonitor(view.picker.right, enumerateMonitors());
+                cycleTargetMonitor(view.picker.right, view.monitors);
                 break;
             case HitKind::PairsPickRightZone:
                 cycleTargetZone(view.picker.right);
@@ -1557,7 +1840,12 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
             case HitKind::PairsCard:
                 if (hit.index >= 0 && static_cast<size_t>(hit.index) < store->pairs.size()) {
                     if (GetKeyState(VK_CONTROL) & 0x8000) {
-                        store->togglePairSelection(static_cast<size_t>(hit.index));
+                        if ((GetKeyState(VK_SHIFT) & 0x8000) && lastSelectAnchor >= 0) {
+                            store->selectPairRange(static_cast<size_t>(lastSelectAnchor), static_cast<size_t>(hit.index));
+                        } else {
+                            store->togglePairSelection(static_cast<size_t>(hit.index));
+                        }
+                        lastSelectAnchor = hit.index;
                     } else if (activateAndTilePair(store->pairs[static_cast<size_t>(hit.index)], work)) {
                         if (!view.pinned) setOpen(false);
                     } else {
@@ -1566,7 +1854,19 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 }
                 break;
             case HitKind::PairsToggleSelect:
-                if (hit.index >= 0) store->togglePairSelection(static_cast<size_t>(hit.index));
+                if (hit.index >= 0) {
+                    if ((GetKeyState(VK_SHIFT) & 0x8000) && lastSelectAnchor >= 0) {
+                        store->selectPairRange(static_cast<size_t>(lastSelectAnchor), static_cast<size_t>(hit.index));
+                    } else {
+                        store->togglePairSelection(static_cast<size_t>(hit.index));
+                    }
+                    lastSelectAnchor = hit.index;
+                }
+                break;
+            case HitKind::PairsCancelSelection:
+                store->clearPairSelection();
+                lastSelectAnchor = -1;
+                setStatus(L"Selection cleared");
                 break;
             case HitKind::PairsPinItem:
                 if (hit.index >= 0 && store->togglePairPin(static_cast<size_t>(hit.index))) {
@@ -1583,8 +1883,14 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 store->invertPairSelection();
                 break;
             case HitKind::PairsClear:
-                store->clearPairs();
-                scroll = 0.f;
+                if (store->selectedPairCount() > 0) {
+                    const size_t removed = store->removeSelectedPairs();
+                    setStatus(removed > 0 ? (L"Removed " + std::to_wstring(removed) + L" selected")
+                                          : L"Selected pairs are pinned");
+                } else {
+                    store->clearPairs();
+                    scroll = 0.f;
+                }
                 break;
             case HitKind::PairsSwap:
                 if (hit.index >= 0) store->swapPair(static_cast<size_t>(hit.index));
@@ -1593,13 +1899,13 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 if (hit.index >= 0) store->removePair(static_cast<size_t>(hit.index));
                 break;
             case HitKind::PairsCardLeftMonitor:
-                if (hit.index >= 0) store->cyclePairMonitor(static_cast<size_t>(hit.index), false, enumerateMonitors());
+                if (hit.index >= 0) store->cyclePairMonitor(static_cast<size_t>(hit.index), false, view.monitors);
                 break;
             case HitKind::PairsCardLeftZone:
                 if (hit.index >= 0) store->cyclePairZone(static_cast<size_t>(hit.index), false);
                 break;
             case HitKind::PairsCardRightMonitor:
-                if (hit.index >= 0) store->cyclePairMonitor(static_cast<size_t>(hit.index), true, enumerateMonitors());
+                if (hit.index >= 0) store->cyclePairMonitor(static_cast<size_t>(hit.index), true, view.monitors);
                 break;
             case HitKind::PairsCardRightZone:
                 if (hit.index >= 0) store->cyclePairZone(static_cast<size_t>(hit.index), true);
@@ -1626,11 +1932,14 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
 }
 
 void PanelWindow::destroy() {
+    KillTimer(hwnd, pairsRefresh);
     finishRename(false);
     finishTextExport(false);
     finishNotesEditor(true);
     finishClipboardView();
     finishHotkeyRecording(false);
+    renderer.shutdownAsync();
+    renderer.discard();
     if (hwnd) {
         RevokeDragDrop(hwnd);
         DestroyWindow(hwnd);

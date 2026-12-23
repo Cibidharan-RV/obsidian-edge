@@ -7,6 +7,9 @@
 
 struct MonitorChoice;
 
+enum class ItemOrigin { ManualDrop, SystemCopy, Generated };
+enum class OriginFilter { All, Manual, Auto };
+
 struct ShelfEntry {
     std::filesystem::path path;
     bool temporary{};
@@ -14,6 +17,7 @@ struct ShelfEntry {
     bool selected{};
     bool pinned{};
     uint64_t selectionOrder{};
+    ItemOrigin origin{ItemOrigin::ManualDrop};
 
     std::wstring effectiveName() const {
         if (!displayName.empty()) return displayName;
@@ -53,6 +57,7 @@ struct ClipboardEntry {
     bool selected{};
     bool pinned{};
     uint64_t selectionOrder{};
+    ItemOrigin origin{ItemOrigin::ManualDrop};
 };
 
 class DropStore {
@@ -83,11 +88,15 @@ public:
 
     void setPinnedPath(std::filesystem::path path);
 
-    bool addShelfPaths(const std::vector<std::filesystem::path>& paths);
+    bool addShelfPaths(const std::vector<std::filesystem::path>& paths, ItemOrigin origin = ItemOrigin::ManualDrop);
     bool removeShelfItem(size_t index);
-    void clearShelf();
+    size_t removeSelectedShelf();
+    void clearShelf(OriginFilter filter = OriginFilter::All);
     void toggleShelfSelection(size_t index);
-    void invertShelfSelection();
+    void selectShelfRange(size_t a, size_t b, OriginFilter filter = OriginFilter::All);
+    void selectAllShelf(OriginFilter filter = OriginFilter::All);
+    void clearShelfSelection();
+    void invertShelfSelection(OriginFilter filter = OriginFilter::All);
     size_t selectedShelfCount() const;
     bool allSelectedShelfPinned() const;
     bool toggleShelfPin(size_t index);
@@ -98,8 +107,12 @@ public:
     bool addPair(WindowPair pair);
     bool swapPair(size_t index);
     bool removePair(size_t index);
+    size_t removeSelectedPairs();
     void clearPairs();
     void togglePairSelection(size_t index);
+    void selectPairRange(size_t a, size_t b);
+    void selectAllPairs();
+    void clearPairSelection();
     void invertPairSelection();
     size_t selectedPairCount() const;
     bool allSelectedPairsPinned() const;
@@ -108,12 +121,16 @@ public:
     bool cyclePairMonitor(size_t index, bool rightSide, const std::vector<MonitorChoice>& monitors);
     bool cyclePairZone(size_t index, bool rightSide);
 
-    void addClipboardText(std::wstring text);
+    void addClipboardText(std::wstring text, ItemOrigin origin = ItemOrigin::ManualDrop);
     bool updateClipboardEntry(size_t index, std::wstring text);
     bool removeClipboardEntry(size_t index);
-    void clearClipboard();
+    size_t removeSelectedClipboard();
+    void clearClipboard(OriginFilter filter = OriginFilter::All);
     void toggleClipboardSelection(size_t index);
-    void invertClipboardSelection();
+    void selectClipboardRange(size_t a, size_t b, OriginFilter filter = OriginFilter::All);
+    void selectAllClipboard(OriginFilter filter = OriginFilter::All);
+    void clearClipboardSelection();
+    void invertClipboardSelection(OriginFilter filter = OriginFilter::All);
     size_t selectedClipboardCount() const;
     int clipboardSelectionRank(size_t index) const;
     bool allSelectedClipboardPinned() const;
@@ -122,6 +139,8 @@ public:
     std::wstring joinedSelectedClipboard() const;
     bool moveClipboardEntryToNotes(size_t index);
     size_t moveSelectedClipboardToNotes();
+
+    static bool matchesOriginFilter(ItemOrigin origin, OriginFilter filter);
 
     ~DropStore();
 };

@@ -297,16 +297,27 @@ bool zipDroppedItemsToShelf(IDataObject* data, const OfferedFormat& f, const Med
     auto zipPath = makeUniqueTempZipPath(zipItems);
     if (zipPath.empty() || !createZipArchive(zipItems, zipPath)) return false;
     auto pos = std::find_if(store.shelf.begin(), store.shelf.end(), [](const ShelfEntry& e) { return !e.pinned; });
-    store.shelf.insert(pos, ShelfEntry{zipPath, true, zipPath.filename().wstring(), false});
+    store.shelf.insert(pos, ShelfEntry{zipPath, true, zipPath.filename().wstring(), false, false, 0, ItemOrigin::Generated});
     return true;
 }
 
 bool receive(IDataObject* data, const OfferedFormat& f, DropStore& store, int activeTab = -1,
-             HWND owner = nullptr, bool dropOnZip = false) {
+             HWND owner = nullptr, bool dropOnZip = false, HWND panelWindow = nullptr, bool* asyncStarted = nullptr) {
     FORMATETC request{static_cast<CLIPFORMAT>(f.id), nullptr, DVASPECT_CONTENT, -1, f.medium};
     Medium m;
     if (!data || !f.id || FAILED(data->GetData(&request, &m)) || !(f.medium & m.tymed)) return false;
     if (dropOnZip && f.kind != DragContent::Text && f.kind != DragContent::Other) {
+        if (f.id == CF_HDROP && panelWindow) {
+            std::vector<std::wstring> paths;
+            if (readDropFilePaths(static_cast<HDROP>(m.hGlobal), paths)) {
+                auto* payload = new std::vector<std::wstring>(std::move(paths));
+                if (PostMessageW(panelWindow, PanelZipExternalPaths, 0, reinterpret_cast<LPARAM>(payload))) {
+                    if (asyncStarted) *asyncStarted = true;
+                    return true;
+                }
+                delete payload;
+            }
+        }
         return zipDroppedItemsToShelf(data, f, m, store);
     }
     if (f.id == CF_HDROP) {
@@ -439,9 +450,13 @@ public:
             SendMessageW(window, PanelQueryDropOnZip, 0, reinterpret_cast<LPARAM>(&pt)) != 0;
         const auto kind = offer.kind;
         try {
-            if (selected && receive(data, offer, store, activeTab, controller, dropOnZip)) {
+            bool asyncStarted = false;
+            if (selected && receive(data, offer, store, activeTab, controller, dropOnZip,
+                                    isPanel ? window : nullptr, &asyncStarted)) {
                 *effect = selected;
-                SendMessageW(controller, DropStored, dropOnZip ? 1 : 0, static_cast<LPARAM>(kind));
+                if (!asyncStarted) {
+                    SendMessageW(controller, DropStored, dropOnZip ? 1 : 0, static_cast<LPARAM>(kind));
+                }
             }
         } catch (const std::bad_alloc&) { result = E_OUTOFMEMORY; }
           catch (const std::exception&) { result = E_FAIL; }

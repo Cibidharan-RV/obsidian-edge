@@ -12,6 +12,9 @@ constexpr UINT PanelHotkeyChanged = WM_APP + 15;
 constexpr UINT PanelCaptureClipboardChanged = WM_APP + 16;
 constexpr UINT PanelKeepAwakeChanged = WM_APP + 17;
 constexpr UINT PanelAwakeModeChanged = WM_APP + 18;
+constexpr UINT PanelWidthChanged = WM_APP + 23;
+constexpr UINT PanelHoverOpenChanged = WM_APP + 24;
+constexpr UINT PanelShelfCountChanged = WM_APP + 25;
 
 class PanelWindow {
     HWND hwnd{};
@@ -31,6 +34,10 @@ class PanelWindow {
     RECT work{};
     UINT dpi{96};
     bool left{}, opened{}, tracking{}, draggingOut{}, draggingOutShelf{}, draggingOutClipboard{};
+    bool resizingPanel{};
+    int resizeStartScreenX{};
+    int resizeStartWidthDip{332};
+    int lastSelectAnchor{-1};
     Tab defaultTextTab{Tab::Notes};
     PanelViewState view;
     HitResult pressedHit{};
@@ -55,7 +62,13 @@ class PanelWindow {
     void copyToClipboard(const std::wstring& text);
     void updateDragHoverCoords(const POINTL* screenPt);
     void updateActivationMode();
+    void applyWindowChrome();
+    void applyEditTheme(HWND edit, bool multiline) const;
     void refreshThemeBrush();
+    void refreshPairsCache();
+    void startAsyncZip(std::vector<struct ZipSourceItem> items);
+    void notifyShelfCountChanged();
+    bool isOnResizeEdge(int clientX) const;
     void beginRename(int index);
     void finishRename(bool commit);
     void beginClipboardView(int index);
@@ -89,7 +102,9 @@ public:
     void syncAppearance(ThemeMode mode, ColorPalette palette, std::wstring hotkeyLabel);
     void syncCaptureClipboard(bool enabled);
     void syncKeepAwake(bool active, AwakeMode mode);
+    void syncPanelOptions(int widthDip, bool hoverToOpen);
     void refresh();
+    void openIfClosed() { if (!opened) setOpen(true); }
     bool create(HWND controller, DropStore& items);
     void layout(RECT area, UINT scale, bool dockLeft);
     bool isOpen() const { return opened; }
