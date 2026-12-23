@@ -15,6 +15,7 @@ constexpr UINT PanelAwakeModeChanged = WM_APP + 18;
 constexpr UINT PanelWidthChanged = WM_APP + 23;
 constexpr UINT PanelHoverOpenChanged = WM_APP + 24;
 constexpr UINT PanelShelfCountChanged = WM_APP + 25;
+constexpr UINT PanelDragAutoRemoveChanged = WM_APP + 27;
 
 class PanelWindow {
     HWND hwnd{};
@@ -23,6 +24,7 @@ class PanelWindow {
     HWND clipViewEdit{};
     HWND notesEdit{};
     HWND textExportEdit{};
+    HWND timerEdit{};
     HFONT renameFont{};
     HFONT clipViewFont{};
     HBRUSH editBgBrush{};
@@ -30,7 +32,11 @@ class PanelWindow {
     WNDPROC prevClipEditProc{};
     WNDPROC prevNotesEditProc{};
     WNDPROC prevExportEditProc{};
+    WNDPROC prevTimerEditProc{};
     bool updatingNotesText{};
+    bool internalDropHandled{};
+    int pendingPairIndex{-1};
+    int pairTileAttempts{};
     RECT work{};
     UINT dpi{96};
     bool left{}, opened{}, tracking{}, draggingOut{}, draggingOutShelf{}, draggingOutClipboard{};
@@ -60,6 +66,11 @@ class PanelWindow {
     void switchTab(Tab next);
     void setStatus(const std::wstring& msg);
     void copyToClipboard(const std::wstring& text);
+    void copyFilesToClipboard(const std::vector<std::filesystem::path>& paths);
+    void beginAutoRemoveSecEdit();
+    void finishAutoRemoveSecEdit(bool commit);
+    std::vector<size_t> visibleTabIndices() const;
+    void moveFocus(int delta);
     void updateDragHoverCoords(const POINTL* screenPt);
     void updateActivationMode();
     void applyWindowChrome();
@@ -91,6 +102,7 @@ class PanelWindow {
     static LRESULT CALLBACK renameEditProcedure(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK multilineEditProcedure(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK exportEditProcedure(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK timerEditProcedure(HWND, UINT, WPARAM, LPARAM);
 
 public:
     void dragHoverChanged(bool active, Tab destination);
@@ -103,6 +115,7 @@ public:
     void syncCaptureClipboard(bool enabled);
     void syncKeepAwake(bool active, AwakeMode mode);
     void syncPanelOptions(int widthDip, bool hoverToOpen);
+    void syncDragAutoRemove(bool enabled, int seconds);
     void refresh();
     void openIfClosed() { if (!opened) setOpen(true); }
     bool create(HWND controller, DropStore& items);

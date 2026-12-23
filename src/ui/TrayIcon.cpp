@@ -2,18 +2,23 @@
 #include <array>
 
 bool TrayIcon::create(HWND owner) {
-    // A three-shelf silhouette with a transparent background.
-    std::array<BYTE, 32> mask, glyph{};
-    mask.fill(0xff);
-    for (int y = 2; y < 14; ++y) for (int x = 2; x < 14; ++x) {
-        if (x < 4 || y == 3 || y == 7 || y == 12) {
-            auto index = static_cast<size_t>(y * 2 + x / 8);
-            auto bit = static_cast<BYTE>(0x80u >> (x % 8));
-            mask[index] &= static_cast<BYTE>(~bit);
-            glyph[index] |= bit;
+    icon = static_cast<HICON>(LoadImageW(
+        GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    if (!icon) {
+        // Fallback three-shelf silhouette with a transparent background.
+        std::array<BYTE, 32> mask, glyph{};
+        mask.fill(0xff);
+        for (int y = 2; y < 14; ++y) for (int x = 2; x < 14; ++x) {
+            if (x < 4 || y == 3 || y == 7 || y == 12) {
+                auto index = static_cast<size_t>(y * 2 + x / 8);
+                auto bit = static_cast<BYTE>(0x80u >> (x % 8));
+                mask[index] &= static_cast<BYTE>(~bit);
+                glyph[index] |= bit;
+            }
         }
+        icon = CreateIcon(GetModuleHandleW(nullptr), 16, 16, 1, 1, mask.data(), glyph.data());
     }
-    icon = CreateIcon(GetModuleHandleW(nullptr), 16, 16, 1, 1, mask.data(), glyph.data());
     data.cbSize = sizeof(data);
     data.hWnd = owner;
     data.uID = 1;

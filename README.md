@@ -24,16 +24,19 @@ A lightweight native Windows (C++20 / Win32 / Direct2D / OLE Drag-and-Drop) edge
   - Drop external files or drag staged shelf items onto the bottom **Zip** dropzone to pack them into a new archive on the shelf.
   - Select multiple shelf items and click **Zip Selected** to bundle them into a `.zip` while keeping the originals on the shelf.
   - Uses a built-in pure C++20 UTF-8 Store ZIP writer (`ZipArchive`).
-- **Item Pinning**: Pin shelf items so they persist across restarts (stored safely in `%LOCALAPPDATA%\EdgeShelf\PinnedFiles\` and `pinned.json`).
+- **Item Pinning & Origin Tags**: Pin shelf items so they persist across restarts (`%LOCALAPPDATA%\EdgeShelf\PinnedFiles\` and `pinned.json`). Cards use distinct color rails and tags for **Drop** (emerald), **Auto** (sky blue), and **Created** (amber), plus a `Missing` indicator if a source file disappears.
+- **Copy Selected Files & Drag Auto-Remove**: Copy selected Shelf files back to the Windows clipboard (`CF_HDROP`), cancel selection with `×` or `Esc`, and optionally enable a configurable **Drag Auto-Remove** timer in Settings (editable in seconds) to clear unpinned items after dragging them out.
+- **Async Thumbnails & Zip**: Image decoding, Shell thumbnails, and Zip creation run on background threads so the UI stays responsive.
 
 ### Clipboard Tab
 - **Full-Text Editable Viewer**: Clicking a clipboard card opens an editable `EDIT` viewer (supports `Ctrl+A`, text selection, live saving, and pinned entry persistence) instead of blindly overwriting the Windows clipboard.
+- **Full-Width Snippets & Quick Actions**: Entries display across the full card width until hovered, when **Copy**, **Pin**, **Save as File**, **Open URL** (for links), and **Remove** icons appear cleanly. Hex color snippets (`#RRGGBB`) display a live color swatch dot.
 - **Export to Text File on Shelf**: Turn any snippet, selected snippets, or active viewer selection into a staged file on the **Shelf** with custom extensions (defaults to `text_doc.txt`, `text_doc_2.txt`, etc., automatically appends `.txt` when no extension is typed, or keeps any custom `.ext` such as `.json`, `.md`, or `.py`).
 - **Drag Out & Send to Notes**: Drag text/URLs out of clipboard cards or move entries directly between **Clipboard** and **Notes**.
 - **Adaptive Drop Routing**: Tracks `LastTextDropTab` so dragging text/URLs onto the shelf defaults to the tab you used last (`Clipboard` or `Notes`).
 - **Selection-Ordered Multi-Copy**: Selecting multiple clipboard entries preserves the exact selection order when copying/appending combined text.
-- **System Copy Capture (Optional Toggle)**: Uses `AddClipboardFormatListener` to automatically capture copied text into **Clipboard** and copied files into **Shelf**.
-- **Item Pinning**: Pin important snippets in `pinned.json` so they are retained across sessions.
+- **Smart System Copy Capture**: Uses `AddClipboardFormatListener` to capture copied text into **Clipboard**, copied files and screenshots/images (`PNG` / bitmap) into **Shelf**, and respects password-manager privacy markers (`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`).
+- **Item Pinning**: Pin important snippets in `pinned.json` so they are retained across sessions (manually dropped items are protected from the 30-item auto-capture cap).
 
 ### Notes Tab
 - **Editable Scratchpad**: Directly type, edit, and select text inside the persistent UTF-8 scratchpad saved to `%LOCALAPPDATA%\EdgeShelf\scratchpad.txt`.
@@ -42,12 +45,15 @@ A lightweight native Windows (C++20 / Win32 / Direct2D / OLE Drag-and-Drop) edge
 
 ### Pairs Tab (Multi-Monitor Window Tiling)
 - **Capture & Save Window Pairs**: Capture active window pairs or select open windows to save reusable workspace pairs (`pairs.json`).
-- **Per-Window Monitor & Zone Assignment**: Assign each window in a pair independently to a monitor (`M1`, `M2`, etc.) and placement zone (`Auto`, `Left`, `Right`, `Full`).
-- **DPI-Safe Activation & Tiling**: Restores, activates, and tiles both windows onto their target monitor work areas cleanly.
+- **Per-Window Monitor & Zone Assignment**: Assign each window in a pair independently to a monitor (`M1`, `M2`, etc.) and placement zone (`Auto`, `Left`, `Right`, `Top`, `Bottom`, `Full`).
+- **Non-Blocking Launch & DPI-Safe Tiling**: Restores/launches missing apps asynchronously without freezing the UI and tiles both windows onto their target monitor work areas cleanly.
 - **Pin Pairs**: Pin favorite window pairs so they stay accessible.
 
-### Settings & Personalization
-- **Organized Settings Cards**: Cleanly grouped sections (**Behavior & Input**, **Position & Display**, **Appearance**) using Fluent-style toggle switches and dropdown menus with hover tooltips.
+### Settings, Keyboard & Windows Integration
+- **Organized Settings Cards**: Cleanly grouped sections (**Behavior & Input**, **Position & Display**, **Appearance**) using Fluent-style toggle switches, editable **Drag Auto-Remove** timer (`1–3600s`), and dropdown menus with hover tooltips.
+- **Resizable Panel & Smart Edge Pill**: Drag the inner edge (`280–520 px`) or pick `Compact` / `Standard` / `Wide` presets, optional **Hover Edge to Open**, and an accent-tinted edge pill with a Keep Awake dot.
+- **Keyboard Navigation**: `Ctrl+1..4` switches tabs, `Up`/`Down` moves focus, `Space` toggles selection, `Enter` opens/tiles, `Delete` removes unpinned items, `Ctrl+A` selects all, and `Esc` clears selection or closes dropdowns.
+- **Native Icon & Smart Relaunch**: Embeds a multi-resolution `.ico`, `PerMonitorV2` manifest, and version metadata. Launching `EdgeShelf.exe` while already running brings up the active panel instead of exiting silently.
 - **Dock Edge & Target Monitor**: Dock on the **Left** or **Right** edge of **Primary**, any connected monitor, or **Follow Focus / Pointer** (automatically moves the edge sensor and panel to whichever monitor has the active focused window or cursor).
 - **Customizable Global Hotkey**: Record custom shortcuts or pick presets via `RegisterHotKey`.
 - **Keep Screen Awake Modes**: Toggle in the header or Settings between **Display Power** (`SetThreadExecutionState`) and **+ Anti-Idle** (`SendInput` every 45 seconds).

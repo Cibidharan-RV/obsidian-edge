@@ -5,6 +5,7 @@
 #include <shellapi.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <shlobj.h>
 #include <uxtheme.h>
 #include <algorithm>
 #include <cfloat>
@@ -13,7 +14,7 @@
 #include <memory>
 
 namespace {
-constexpr UINT_PTR motion = 1, collapse = 2, dragSwitch = 3, statusClear = 4, notesSave = 5, pairsRefresh = 6;
+constexpr UINT_PTR motion = 1, collapse = 2, dragSwitch = 3, statusClear = 4, notesSave = 5, pairsRefresh = 6, pairTileRetry = 7;
 constexpr DWORD kDwmBorderColorAttr = 34;
 
 OriginFilter nextOriginFilter(OriginFilter f) {
@@ -73,6 +74,8 @@ bool PanelWindow::create(HWND owner, DropStore& items) {
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"EdgeShelf.Panel";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = static_cast<HICON>(LoadImageW(wc.hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
         L"EdgeShelf", WS_POPUP, 0, 0, 1, 1, owner, nullptr, wc.hInstance, this);
@@ -159,7 +162,8 @@ void PanelWindow::startAsyncZip(std::vector<ZipSourceItem> items) {
 void PanelWindow::updateActivationMode() {
     if (!hwnd) return;
     const bool allowFocus = (renameEdit != nullptr) || (clipViewEdit != nullptr) ||
-                            (notesEdit != nullptr) || (textExportEdit != nullptr) || view.recordingHotkey;
+                            (notesEdit != nullptr) || (textExportEdit != nullptr) ||
+                            (timerEdit != nullptr) || view.recordingHotkey;
     const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     const LONG_PTR next = allowFocus ? (ex & ~WS_EX_NOACTIVATE) : (ex | WS_EX_NOACTIVATE);
     if (next != ex) SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
@@ -186,6 +190,7 @@ void PanelWindow::syncAppearance(ThemeMode mode, ColorPalette palette, std::wstr
         applyEditTheme(notesEdit, true);
         applyEditTheme(renameEdit, false);
         applyEditTheme(textExportEdit, false);
+        applyEditTheme(timerEdit, false);
         if (opened || position > 0) InvalidateRect(hwnd, nullptr, FALSE);
     }
 }
@@ -210,6 +215,177 @@ void PanelWindow::syncPanelOptions(int widthDip, bool hoverToOpen) {
         if (notesEdit) layoutNotesEditor();
         if (textExportEdit) layoutTextExportEdit();
     }
+}
+
+void PanelWindow::syncDragAutoRemove(bool enabled, int seconds) {
+    view.dragAutoRemove = enabled;
+    view.dragAutoRemoveSec = std::clamp(seconds, 1, 3600);
+    if (opened || position > 0) InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void PanelWindow::copyFilesToClipboard(const std::vector<std::filesystem::path>& paths) {
+    if (paths.empty()) return;
+    std::wstring packed;
+    for (const auto& p : paths) {
+        const auto s = p.wstring();
+        if (s.empty()) continue;
+        packed += s;
+        packed.push_back(L'\0');
+    }
+    if (packed.empty()) return;
+    packed.push_back(L'\0');
+    const size_t pathBytes = packed.size() * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GHND, sizeof(DROPFILES) + pathBytes);
+    if (!mem) return;
+    auto* bytes = static_cast<BYTE*>(GlobalLock(mem));
+    if (!bytes) {
+        GlobalFree(mem);
+        return;
+    }
+    DROPFILES df{};
+    df.pFiles = sizeof(DROPFILES);
+    df.fWide = TRUE;
+    memcpy(bytes, &df, sizeof(df));
+    memcpy(bytes + sizeof(df), packed.data(), pathBytes);
+    GlobalUnlock(mem);
+    if (!OpenClipboard(hwnd)) {
+        GlobalFree(mem);
+        return;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_HDROP, mem)) {
+        CloseClipboard();
+        GlobalFree(mem);
+        return;
+    }
+    CloseClipboard();
+}
+
+void PanelWindow::beginAutoRemoveSecEdit() {
+    finishAutoRemoveSecEdit(false);
+    view.editingAutoRemoveSec = true;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    UpdateWindow(hwnd);
+    const D2D1_RECT_F dip = renderer.autoRemoveTimerRect();
+    if (dip.right <= dip.left || dip.bottom <= dip.top) {
+        view.editingAutoRemoveSec = false;
+        return;
+    }
+    const int x = MulDiv(static_cast<int>(std::lround(dip.left)), static_cast<int>(dpi), 96);
+    const int y = MulDiv(static_cast<int>(std::lround(dip.top)), static_cast<int>(dpi), 96);
+    const int w = std::max(36, MulDiv(static_cast<int>(std::lround(dip.right - dip.left)), static_cast<int>(dpi), 96));
+    const int h = std::max(18, MulDiv(static_cast<int>(std::lround(dip.bottom - dip.top)), static_cast<int>(dpi), 96));
+    const std::wstring current = std::to_wstring(view.dragAutoRemoveSec);
+    timerEdit = CreateWindowExW(0, L"EDIT", current.c_str(),
+        WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
+        x, y, w, h, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!timerEdit) {
+        view.editingAutoRemoveSec = false;
+        return;
+    }
+    updateActivationMode();
+    SetWindowLongPtrW(timerEdit, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    prevTimerEditProc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(timerEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(timerEditProcedure)));
+    if (!renameFont) {
+        renameFont = CreateFontW(-MulDiv(12, static_cast<int>(dpi), 96), 0, 0, 0, FW_SEMIBOLD,
+            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    }
+    if (renameFont) SendMessageW(timerEdit, WM_SETFONT, reinterpret_cast<WPARAM>(renameFont), TRUE);
+    applyEditTheme(timerEdit, false);
+    SetForegroundWindow(hwnd);
+    SetFocus(timerEdit);
+    SendMessageW(timerEdit, EM_SETSEL, 0, -1);
+}
+
+void PanelWindow::finishAutoRemoveSecEdit(bool commit) {
+    if (!timerEdit && !view.editingAutoRemoveSec) return;
+    HWND edit = timerEdit;
+    timerEdit = nullptr;
+    view.editingAutoRemoveSec = false;
+    int nextSec = view.dragAutoRemoveSec;
+    if (commit && edit) {
+        const std::wstring txt = readEditText(edit);
+        if (!txt.empty()) {
+            nextSec = std::clamp(_wtoi(txt.c_str()), 1, 3600);
+        }
+    }
+    if (edit) {
+        if (prevTimerEditProc) {
+            SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(prevTimerEditProc));
+            prevTimerEditProc = nullptr;
+        }
+        DestroyWindow(edit);
+    }
+    updateActivationMode();
+    if (commit) {
+        view.dragAutoRemoveSec = nextSec;
+        if (ownerHwnd) {
+            SendMessageW(ownerHwnd, PanelDragAutoRemoveChanged,
+                         view.dragAutoRemove ? 1 : 0, static_cast<LPARAM>(view.dragAutoRemoveSec));
+        }
+        setStatus(L"Auto-remove timer: " + std::to_wstring(view.dragAutoRemoveSec) + L" s");
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+LRESULT CALLBACK PanelWindow::timerEditProcedure(HWND edit, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* self = reinterpret_cast<PanelWindow*>(GetWindowLongPtrW(edit, GWLP_USERDATA));
+    if (!self || !self->prevTimerEditProc) return DefWindowProcW(edit, msg, wp, lp);
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_RETURN) {
+            self->finishAutoRemoveSecEdit(true);
+            return 0;
+        }
+        if (wp == VK_ESCAPE) {
+            self->finishAutoRemoveSecEdit(false);
+            return 0;
+        }
+    }
+    if (msg == WM_GETDLGCODE) return DLGC_WANTALLKEYS;
+    if (msg == WM_KILLFOCUS) {
+        self->finishAutoRemoveSecEdit(true);
+        return 0;
+    }
+    return CallWindowProcW(self->prevTimerEditProc, edit, msg, wp, lp);
+}
+
+std::vector<size_t> PanelWindow::visibleTabIndices() const {
+    std::vector<size_t> out;
+    if (!store) return out;
+    if (view.tab == Tab::Shelf) {
+        for (size_t i = 0; i < store->shelf.size(); ++i) {
+            if (DropStore::matchesOriginFilter(store->shelf[i].origin, view.shelfFilter)) out.push_back(i);
+        }
+    } else if (view.tab == Tab::Clipboard && view.viewingClipboardIndex < 0) {
+        for (size_t i = 0; i < store->clipboard.size(); ++i) {
+            if (DropStore::matchesOriginFilter(store->clipboard[i].origin, view.clipboardFilter)) out.push_back(i);
+        }
+    } else if (view.tab == Tab::Pairs && !view.picker.active) {
+        for (size_t i = 0; i < store->pairs.size(); ++i) out.push_back(i);
+    }
+    return out;
+}
+
+void PanelWindow::moveFocus(int delta) {
+    const auto visible = visibleTabIndices();
+    if (visible.empty()) {
+        view.focusedIndex = -1;
+        return;
+    }
+    int pos = -1;
+    for (size_t i = 0; i < visible.size(); ++i) {
+        if (static_cast<int>(visible[i]) == view.focusedIndex) { pos = static_cast<int>(i); break; }
+    }
+    if (pos < 0) pos = (delta > 0) ? 0 : static_cast<int>(visible.size()) - 1;
+    else pos = std::clamp(pos + delta, 0, static_cast<int>(visible.size()) - 1);
+    view.focusedIndex = static_cast<int>(visible[static_cast<size_t>(pos)]);
+    const float stride = (view.tab == Tab::Pairs) ? 96.f : 56.f;
+    const float targetY = static_cast<float>(pos) * stride;
+    if (targetY < scroll) scroll = targetY;
+    else if (targetY > scroll + 220.f) scroll = std::clamp(targetY - 180.f, 0.f, maximumScroll);
+    InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 void PanelWindow::dragHoverChanged(bool active, Tab destination) {
@@ -277,11 +453,13 @@ void PanelWindow::refresh() {
 
 void PanelWindow::switchTab(Tab next) {
     finishRename(true);
+    finishAutoRemoveSecEdit(true);
     finishTextExport(false);
     finishClipboardView();
     finishHotkeyRecording(true);
     view.openDropdown = SettingsDropdown::None;
     view.dockOverlayOpen = false;
+    view.focusedIndex = -1;
     lastSelectAnchor = -1;
     if (next != Tab::Notes) finishNotesEditor(true);
     if (view.tab != next) {
@@ -818,11 +996,13 @@ void PanelWindow::setOpen(bool value) {
     if (!value) {
         KillTimer(hwnd, pairsRefresh);
         finishRename(true);
+        finishAutoRemoveSecEdit(true);
         finishTextExport(false);
         finishNotesEditor(true);
         finishClipboardView();
         finishHotkeyRecording(false);
         view.openDropdown = SettingsDropdown::None;
+        view.focusedIndex = -1;
     }
     if (value && !renderer.initialize()) {
         renderer.discard();
@@ -883,7 +1063,7 @@ void PanelWindow::checkLeave() {
     GetWindowRect(hwnd, &rect);
     GetCursorPos(&pt);
     if (opened && !view.pinned && !view.dragHovering && !draggingOut &&
-        !renameEdit && !clipViewEdit && !textExportEdit && !view.recordingHotkey &&
+        !renameEdit && !clipViewEdit && !textExportEdit && !timerEdit && !view.recordingHotkey &&
         view.openDropdown == SettingsDropdown::None && !PtInRect(&rect, pt)) {
         if (notesEdit && GetFocus() == notesEdit) return;
         SetTimer(hwnd, collapse, 400, nullptr);
@@ -915,14 +1095,15 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
         ScreenToClient(hwnd, &pt);
         HWND child = ChildWindowFromPointEx(hwnd, pt, CWP_SKIPINVISIBLE);
         const bool overChild = (child && child != hwnd);
-        return (overChild || renameEdit || textExportEdit || view.recordingHotkey) ? MA_ACTIVATE : MA_NOACTIVATE;
+        return (overChild || renameEdit || textExportEdit || timerEdit || view.recordingHotkey) ? MA_ACTIVATE : MA_NOACTIVATE;
     }
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC:
         if (reinterpret_cast<HWND>(l) == renameEdit ||
             reinterpret_cast<HWND>(l) == clipViewEdit ||
             reinterpret_cast<HWND>(l) == notesEdit ||
-            reinterpret_cast<HWND>(l) == textExportEdit) {
+            reinterpret_cast<HWND>(l) == textExportEdit ||
+            reinterpret_cast<HWND>(l) == timerEdit) {
             HDC hdc = reinterpret_cast<HDC>(p);
             SetTextColor(hdc, toColorRef(view.colors.primary));
             SetBkColor(hdc, toColorRef(view.colors.surfaceAlt));
@@ -984,7 +1165,12 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
             }
             return 0;
         }
-        if (m == WM_KEYDOWN && !renameEdit && !textExportEdit && !clipViewEdit && (!notesEdit || GetFocus() != notesEdit)) {
+        if (m == WM_KEYDOWN && !renameEdit && !textExportEdit && !timerEdit && !clipViewEdit && (!notesEdit || GetFocus() != notesEdit)) {
+            if ((GetKeyState(VK_CONTROL) & 0x8000) && p >= '1' && p <= '4') {
+                switchTab(static_cast<Tab>(p - '1'));
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (p == VK_ESCAPE) {
                 if (view.openDropdown != SettingsDropdown::None) {
                     view.openDropdown = SettingsDropdown::None;
@@ -1015,6 +1201,82 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 else if (view.tab == Tab::Pairs) store->selectAllPairs();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
+            }
+            if (!view.dockOverlayOpen && store) {
+                if (p == VK_DOWN) { moveFocus(1); return 0; }
+                if (p == VK_UP) { moveFocus(-1); return 0; }
+                if (p == VK_SPACE && view.focusedIndex >= 0) {
+                    const size_t fi = static_cast<size_t>(view.focusedIndex);
+                    if (view.tab == Tab::Shelf && fi < store->shelf.size()) store->toggleShelfSelection(fi);
+                    else if (view.tab == Tab::Clipboard && fi < store->clipboard.size()) store->toggleClipboardSelection(fi);
+                    else if (view.tab == Tab::Pairs && fi < store->pairs.size()) store->togglePairSelection(fi);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (p == VK_RETURN && view.focusedIndex >= 0) {
+                    const size_t fi = static_cast<size_t>(view.focusedIndex);
+                    if (view.tab == Tab::Shelf && fi < store->shelf.size()) {
+                        ShellExecuteW(hwnd, L"open", store->shelf[fi].path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                        return 0;
+                    }
+                    if (view.tab == Tab::Clipboard && fi < store->clipboard.size()) {
+                        beginClipboardView(view.focusedIndex);
+                        return 0;
+                    }
+                    if (view.tab == Tab::Pairs && fi < store->pairs.size()) {
+                        bool needsRetry = false;
+                        if (startActivateAndTilePair(store->pairs[fi], work, needsRetry)) {
+                            if (needsRetry) {
+                                pendingPairIndex = view.focusedIndex;
+                                pairTileAttempts = 0;
+                                SetTimer(hwnd, pairTileRetry, 150, nullptr);
+                                setStatus(L"Launching pair windows...");
+                            } else if (!view.pinned) {
+                                setOpen(false);
+                            }
+                        } else {
+                            setStatus(L"Could not restore pair windows");
+                        }
+                        return 0;
+                    }
+                }
+                if (p == VK_DELETE) {
+                    if (view.tab == Tab::Shelf) {
+                        if (store->selectedShelfCount() > 0) {
+                            store->removeSelectedShelf();
+                            renderer.pruneUnusedPreviews(*store);
+                            notifyShelfCountChanged();
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return 0;
+                        } else if (view.focusedIndex >= 0 && store->removeShelfItem(static_cast<size_t>(view.focusedIndex))) {
+                            renderer.pruneUnusedPreviews(*store);
+                            notifyShelfCountChanged();
+                            view.focusedIndex = -1;
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return 0;
+                        }
+                    } else if (view.tab == Tab::Clipboard) {
+                        if (store->selectedClipboardCount() > 0) {
+                            store->removeSelectedClipboard();
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return 0;
+                        } else if (view.focusedIndex >= 0 && store->removeClipboardEntry(static_cast<size_t>(view.focusedIndex))) {
+                            view.focusedIndex = -1;
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return 0;
+                        }
+                    } else if (view.tab == Tab::Pairs) {
+                        if (store->selectedPairCount() > 0) {
+                            store->removeSelectedPairs();
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return 0;
+                        } else if (view.focusedIndex >= 0 && store->removePair(static_cast<size_t>(view.focusedIndex))) {
+                            view.focusedIndex = -1;
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return 0;
+                        }
+                    }
+                }
             }
         }
         break;
@@ -1077,6 +1339,7 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
         return (draggingOut ? 1 : 0) | (draggingOutShelf ? 2 : 0) | (draggingOutClipboard ? 4 : 0);
     case PanelZipDraggedItems: {
         if (!store || activeDragItems.empty() || view.zipBusy) return 0;
+        internalDropHandled = true;
         std::vector<ZipSourceItem> zipItems;
         zipItems.reserve(activeDragItems.size());
         for (const auto& item : activeDragItems) {
@@ -1087,6 +1350,7 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
     }
     case PanelMoveDraggedClipboardToNotes: {
         if (!store) return 0;
+        internalDropHandled = true;
         bool moved = false;
         if (activeDragClipboardMulti) {
             moved = store->moveSelectedClipboardToNotes() > 0;
@@ -1152,7 +1416,7 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
             GetCursorPos(&pt);
             GetWindowRect(hwnd, &r);
             if (!view.pinned && !view.dragHovering && !draggingOut &&
-                !renameEdit && !clipViewEdit && !textExportEdit && !view.recordingHotkey &&
+                !renameEdit && !clipViewEdit && !textExportEdit && !timerEdit && !view.recordingHotkey &&
                 view.openDropdown == SettingsDropdown::None &&
                 !(notesEdit && GetFocus() == notesEdit) && !PtInRect(&r, pt)) {
                 setOpen(false);
@@ -1186,6 +1450,22 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else {
                 KillTimer(hwnd, pairsRefresh);
+            }
+        }
+        if (p == pairTileRetry) {
+            if (!store || pendingPairIndex < 0 || static_cast<size_t>(pendingPairIndex) >= store->pairs.size()) {
+                KillTimer(hwnd, pairTileRetry);
+                pendingPairIndex = -1;
+            } else {
+                const bool done = pollAndTilePendingPair(store->pairs[static_cast<size_t>(pendingPairIndex)], work);
+                if (done || ++pairTileAttempts >= 30) {
+                    KillTimer(hwnd, pairTileRetry);
+                    pendingPairIndex = -1;
+                    if (done) {
+                        setStatus(L"Pair tiled");
+                        if (!view.pinned) setOpen(false);
+                    }
+                }
             }
         }
         return 0;
@@ -1239,9 +1519,19 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                     draggingOut = true;
                     draggingOutShelf = true;
                     draggingOutClipboard = false;
-                    StartShelfDragOut(activeDragItems);
+                    internalDropHandled = false;
+                    DWORD outEffect = DROPEFFECT_NONE;
+                    const HRESULT hr = StartShelfDragOut(activeDragItems, &outEffect);
                     draggingOutShelf = false;
                     draggingOut = false;
+                    if (hr == DRAGDROP_S_DROP && outEffect != DROPEFFECT_NONE && !internalDropHandled && view.dragAutoRemove) {
+                        std::vector<std::filesystem::path> draggedPaths;
+                        draggedPaths.reserve(activeDragItems.size());
+                        for (const auto& di : activeDragItems) draggedPaths.push_back(di.path);
+                        const ULONGLONG expireAt = GetTickCount64() + static_cast<ULONGLONG>(view.dragAutoRemoveSec) * 1000ULL;
+                        store->scheduleShelfExpire(draggedPaths, expireAt);
+                        setStatus(L"Auto-removing in " + std::to_wstring(view.dragAutoRemoveSec) + L"s");
+                    }
                     activeDragItems.clear();
                     view.dragOverZip = false;
                     InvalidateRect(hwnd, nullptr, FALSE);
@@ -1251,15 +1541,30 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                     const auto& clicked = store->clipboard[static_cast<size_t>(idx)];
                     activeDragClipboardMulti = clicked.selected && store->selectedClipboardCount() > 1;
                     activeDragClipboardIndex = idx;
+                    std::vector<std::wstring> draggedTexts;
+                    if (activeDragClipboardMulti) {
+                        for (const auto& ce : store->clipboard) {
+                            if (ce.selected) draggedTexts.push_back(ce.text);
+                        }
+                    } else {
+                        draggedTexts.push_back(clicked.text);
+                    }
                     const std::wstring text = activeDragClipboardMulti
                         ? store->joinedSelectedClipboard()
                         : clicked.text;
                     draggingOut = true;
                     draggingOutShelf = false;
                     draggingOutClipboard = true;
-                    StartTextDragOut(text);
+                    internalDropHandled = false;
+                    DWORD outEffect = DROPEFFECT_NONE;
+                    const HRESULT hr = StartTextDragOut(text, &outEffect);
                     draggingOutClipboard = false;
                     draggingOut = false;
+                    if (hr == DRAGDROP_S_DROP && outEffect != DROPEFFECT_NONE && !internalDropHandled && view.dragAutoRemove) {
+                        const ULONGLONG expireAt = GetTickCount64() + static_cast<ULONGLONG>(view.dragAutoRemoveSec) * 1000ULL;
+                        store->scheduleClipboardExpire(draggedTexts, expireAt);
+                        setStatus(L"Auto-removing in " + std::to_wstring(view.dragAutoRemoveSec) + L"s");
+                    }
                     activeDragClipboardIndex = -1;
                     activeDragClipboardMulti = false;
                     InvalidateRect(hwnd, nullptr, FALSE);
@@ -1292,6 +1597,8 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
         return 0;
     case WM_LBUTTONDOWN: {
         if (renameEdit) finishRename(true);
+        if (timerEdit) finishAutoRemoveSecEdit(true);
+        view.focusedIndex = -1;
         if (isOnResizeEdge(GET_X_LPARAM(l)) && !view.recordingHotkey) {
             resizingPanel = true;
             POINT pt{};
@@ -1489,6 +1796,22 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                 if (ownerHwnd) SendMessageW(ownerHwnd, PanelCaptureClipboardChanged, view.captureClipboard ? 1 : 0, 0);
                 setStatus(view.captureClipboard ? L"System copy capture: ON" : L"System copy capture: OFF");
                 break;
+            case HitKind::SettingsDragAutoRemoveToggle:
+                view.openDropdown = SettingsDropdown::None;
+                view.dragAutoRemove = !view.dragAutoRemove;
+                if (ownerHwnd) {
+                    SendMessageW(ownerHwnd, PanelDragAutoRemoveChanged,
+                                 view.dragAutoRemove ? 1 : 0, static_cast<LPARAM>(view.dragAutoRemoveSec));
+                }
+                setStatus(view.dragAutoRemove
+                    ? (L"Drag auto-remove: ON (" + std::to_wstring(view.dragAutoRemoveSec) + L"s)")
+                    : L"Drag auto-remove: OFF");
+                break;
+            case HitKind::SettingsDragAutoRemoveSec:
+                view.openDropdown = SettingsDropdown::None;
+                pressedHit = {};
+                beginAutoRemoveSecEdit();
+                return 0;
             case HitKind::SettingsKeepAwakeToggle:
                 view.openDropdown = SettingsDropdown::None;
                 view.keepAwake = !view.keepAwake;
@@ -1549,6 +1872,18 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                     setStatus(store->allSelectedShelfPinned() ? L"Pinned selected Shelf items" : L"Unpinned selected Shelf items");
                 }
                 break;
+            case HitKind::ShelfCopySelected: {
+                std::vector<std::filesystem::path> paths;
+                for (const auto& entry : store->shelf) {
+                    if (entry.selected) paths.push_back(entry.path);
+                }
+                if (!paths.empty()) {
+                    copyFilesToClipboard(paths);
+                    setStatus(L"Copied " + std::to_wstring(paths.size()) +
+                              (paths.size() == 1 ? L" file to clipboard" : L" files to clipboard"));
+                }
+                break;
+            }
             case HitKind::ShelfRename:
                 if (hit.index >= 0) {
                     pressedHit = {};
@@ -1679,6 +2014,20 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
             case HitKind::ClipboardCycleFilter:
                 view.clipboardFilter = nextOriginFilter(view.clipboardFilter);
                 scroll = 0.f;
+                break;
+            case HitKind::ClipboardCopyItem:
+                if (hit.index >= 0 && static_cast<size_t>(hit.index) < store->clipboard.size()) {
+                    copyToClipboard(store->clipboard[static_cast<size_t>(hit.index)].text);
+                    setStatus(L"Snippet copied");
+                }
+                break;
+            case HitKind::ClipboardOpenUrl:
+                if (hit.index >= 0 && static_cast<size_t>(hit.index) < store->clipboard.size()) {
+                    std::wstring url = store->clipboard[static_cast<size_t>(hit.index)].text;
+                    while (!url.empty() && (url.front() == L' ' || url.front() == L'\t' || url.front() == L'\r' || url.front() == L'\n')) url.erase(0, 1);
+                    while (!url.empty() && (url.back() == L' ' || url.back() == L'\t' || url.back() == L'\r' || url.back() == L'\n')) url.pop_back();
+                    if (!url.empty()) ShellExecuteW(hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
                 break;
             case HitKind::ClipboardPinItem:
                 if (hit.index >= 0 && store->toggleClipboardPin(static_cast<size_t>(hit.index))) {
@@ -1846,10 +2195,20 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
                             store->togglePairSelection(static_cast<size_t>(hit.index));
                         }
                         lastSelectAnchor = hit.index;
-                    } else if (activateAndTilePair(store->pairs[static_cast<size_t>(hit.index)], work)) {
-                        if (!view.pinned) setOpen(false);
                     } else {
-                        setStatus(L"Could not restore pair windows");
+                        bool needsRetry = false;
+                        if (startActivateAndTilePair(store->pairs[static_cast<size_t>(hit.index)], work, needsRetry)) {
+                            if (needsRetry) {
+                                pendingPairIndex = hit.index;
+                                pairTileAttempts = 0;
+                                SetTimer(hwnd, pairTileRetry, 150, nullptr);
+                                setStatus(L"Launching pair windows...");
+                            } else if (!view.pinned) {
+                                setOpen(false);
+                            }
+                        } else {
+                            setStatus(L"Could not restore pair windows");
+                        }
                     }
                 }
                 break;
@@ -1933,7 +2292,9 @@ LRESULT PanelWindow::handle(UINT m, WPARAM p, LPARAM l) {
 
 void PanelWindow::destroy() {
     KillTimer(hwnd, pairsRefresh);
+    KillTimer(hwnd, pairTileRetry);
     finishRename(false);
+    finishAutoRemoveSecEdit(false);
     finishTextExport(false);
     finishNotesEditor(true);
     finishClipboardView();

@@ -7,9 +7,12 @@
 #include "core/DropStore.h"
 #include <shlobj.h>
 #include <shellscalingapi.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <cwchar>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace {
@@ -17,7 +20,60 @@ constexpr wchar_t controllerClass[] = L"EdgeShelf.Controller";
 constexpr UINT shortcutId = 1;
 constexpr UINT_PTR awakeTimerId = 2;
 constexpr UINT_PTR followTimerId = 3;
+constexpr UINT_PTR expireTimerId = 4;
+constexpr UINT RevealFromRelaunch = WM_APP + 26;
 constexpr UINT WM_DWM_COLOR_CHANGED = 0x0320;
+
+std::filesystem::path makeUniqueCapturePath() {
+    wchar_t temp[MAX_PATH]{};
+    const DWORD len = GetTempPathW(MAX_PATH, temp);
+    if (!len || len >= MAX_PATH) return {};
+    const auto dir = std::filesystem::path(temp) / L"EdgeShelf" / L"Captures";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return {};
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t base[64]{};
+    swprintf_s(base, L"Screenshot_%04u%02u%02u_%02u%02u%02u",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    auto candidate = dir / (std::wstring(base) + L".png");
+    if (!std::filesystem::exists(candidate, ec)) return candidate;
+    for (int i = 2; i < 1000; ++i) {
+        candidate = dir / (std::wstring(base) + L"_" + std::to_wstring(i) + L".png");
+        if (!std::filesystem::exists(candidate, ec)) return candidate;
+    }
+    return {};
+}
+
+bool saveHBitmapAsPng(HBITMAP hbm, const std::filesystem::path& outPath) {
+    if (!hbm || outPath.empty()) return false;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))))
+        return false;
+    ComPtr<IWICBitmap> wicBmp;
+    if (FAILED(wic->CreateBitmapFromHBITMAP(hbm, nullptr, WICBitmapUseAlpha, &wicBmp)))
+        return false;
+    ComPtr<IWICStream> stream;
+    if (FAILED(wic->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromFilename(outPath.c_str(), GENERIC_WRITE)))
+        return false;
+    ComPtr<IWICBitmapEncoder> encoder;
+    if (FAILED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) ||
+        FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)))
+        return false;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    if (FAILED(encoder->CreateNewFrame(&frame, nullptr)) ||
+        FAILED(frame->Initialize(nullptr)) ||
+        FAILED(frame->WriteSource(wicBmp.Get(), nullptr)) ||
+        FAILED(frame->Commit()) ||
+        FAILED(encoder->Commit())) {
+        DeleteFileW(outPath.c_str());
+        return false;
+    }
+    return true;
+}
 
 struct Application;
 Application* g_appInstance = nullptr;
@@ -33,6 +89,8 @@ struct Application {
     TrayIcon tray;
     UINT taskbarCreated{};
     bool left{true}, shortcutRegistered{}, clipboardListening{}, captureClipboardEnabled{true}, keepAwake{}, hoverToOpen{};
+    bool dragAutoRemove{};
+    int dragAutoRemoveSec{30};
     int panelWidthDip{340};
     Tab lastTextDropTab{Tab::Notes};
     ThemeMode themeMode{ThemeMode::Dark};
@@ -165,6 +223,8 @@ struct Application {
         captureClipboardEnabled = GetPrivateProfileIntW(L"Panel", L"CaptureClipboard", 1, config.c_str()) != 0;
         panelWidthDip = std::clamp<int>(GetPrivateProfileIntW(L"Panel", L"PanelWidth", 340, config.c_str()), 280, 520);
         hoverToOpen = GetPrivateProfileIntW(L"Panel", L"HoverToOpen", 0, config.c_str()) != 0;
+        dragAutoRemove = GetPrivateProfileIntW(L"Panel", L"DragAutoRemove", 0, config.c_str()) != 0;
+        dragAutoRemoveSec = std::clamp<int>(GetPrivateProfileIntW(L"Panel", L"DragAutoRemoveSec", 30, config.c_str()), 1, 3600);
 
         left = _wcsicmp(dock, L"Right") != 0;
         monitorPref = monitor;
@@ -203,7 +263,10 @@ struct Application {
         const std::wstring widthStr = std::to_wstring(panelWidthDip);
         const bool okW = WritePrivateProfileStringW(L"Panel", L"PanelWidth", widthStr.c_str(), config.c_str()) != FALSE;
         const bool okHover = WritePrivateProfileStringW(L"Panel", L"HoverToOpen", hoverToOpen ? L"1" : L"0", config.c_str()) != FALSE;
-        return okHk && okDock && okMon && okTextTab && okTheme && okPal && okCap && okAwake && okW && okHover;
+        const bool okAutoRem = WritePrivateProfileStringW(L"Panel", L"DragAutoRemove", dragAutoRemove ? L"1" : L"0", config.c_str()) != FALSE;
+        const std::wstring autoSecStr = std::to_wstring(dragAutoRemoveSec);
+        const bool okAutoSec = WritePrivateProfileStringW(L"Panel", L"DragAutoRemoveSec", autoSecStr.c_str(), config.c_str()) != FALSE;
+        return okHk && okDock && okMon && okTextTab && okTheme && okPal && okCap && okAwake && okW && okHover && okAutoRem && okAutoSec;
     }
 
     void syncEdgeVisuals() {
@@ -249,6 +312,23 @@ struct Application {
         if (clipOwner && (clipOwner == panel.handle() || clipOwner == controller ||
                           IsChild(panel.handle(), clipOwner))) return;
 
+        // Respect Windows / password-manager privacy markers.
+        static const UINT fmtExclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+        static const UINT fmtHistory = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+        if (fmtExclude && IsClipboardFormatAvailable(fmtExclude)) return;
+        if (fmtHistory && IsClipboardFormatAvailable(fmtHistory)) {
+            if (!OpenClipboard(controller)) return;
+            bool allow = true;
+            if (HANDLE h = GetClipboardData(fmtHistory)) {
+                if (const auto* flag = static_cast<const DWORD*>(GlobalLock(h))) {
+                    if (GlobalSize(h) >= sizeof(DWORD) && *flag == 0) allow = false;
+                    GlobalUnlock(h);
+                }
+            }
+            CloseClipboard();
+            if (!allow) return;
+        }
+
         if (IsClipboardFormatAvailable(CF_HDROP)) {
             if (!OpenClipboard(controller)) return;
             HANDLE data = GetClipboardData(CF_HDROP);
@@ -276,6 +356,43 @@ struct Application {
                 syncEdgeVisuals();
             }
             return;
+        }
+
+        static const UINT fmtPng = RegisterClipboardFormatW(L"PNG");
+        if ((fmtPng && IsClipboardFormatAvailable(fmtPng)) || IsClipboardFormatAvailable(CF_BITMAP)) {
+            if (!OpenClipboard(controller)) return;
+            std::filesystem::path savedPath;
+            if (fmtPng && IsClipboardFormatAvailable(fmtPng)) {
+                if (HANDLE data = GetClipboardData(fmtPng)) {
+                    const SIZE_T bytesLen = GlobalSize(data);
+                    if (const auto* raw = static_cast<const char*>(GlobalLock(data))) {
+                        if (bytesLen > 0) {
+                            const auto outPath = makeUniqueCapturePath();
+                            if (!outPath.empty()) {
+                                std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
+                                out.write(raw, static_cast<std::streamsize>(bytesLen));
+                                out.close();
+                                if (out) savedPath = outPath;
+                            }
+                        }
+                        GlobalUnlock(data);
+                    }
+                }
+            }
+            if (savedPath.empty() && IsClipboardFormatAvailable(CF_BITMAP)) {
+                if (auto hbm = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP))) {
+                    const auto outPath = makeUniqueCapturePath();
+                    if (!outPath.empty() && saveHBitmapAsPng(hbm, outPath)) savedPath = outPath;
+                }
+            }
+            CloseClipboard();
+            if (!savedPath.empty()) {
+                auto pos = std::find_if(store.shelf.begin(), store.shelf.end(), [](const ShelfEntry& e) { return !e.pinned; });
+                store.shelf.insert(pos, ShelfEntry{savedPath, true, savedPath.filename().wstring(), false, false, 0, ItemOrigin::SystemCopy});
+                panel.refresh();
+                syncEdgeVisuals();
+                return;
+            }
         }
 
         if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return;
@@ -314,6 +431,8 @@ struct Application {
         panel.syncCaptureClipboard(captureClipboardEnabled);
         panel.syncKeepAwake(keepAwake, awakeMode);
         panel.syncPanelOptions(panelWidthDip, hoverToOpen);
+        panel.syncDragAutoRemove(dragAutoRemove, dragAutoRemoveSec);
+        SetTimer(controller, expireTimerId, 1000, nullptr);
         layout(isFollowMode()
             ? resolveActiveFocusOrCursorMonitor(controller, panel.handle(), edge.sensorHandle(), edge.pillHandle())
             : resolveMonitorChoice(monitorPref));
@@ -384,6 +503,7 @@ struct Application {
         switch (m) {
         case WM_CLOSE: PostQuitMessage(0); return 0;
         case TogglePanel: app->toggle(false); return 0;
+        case RevealFromRelaunch: app->toggle(true); return 0;
         case OpenPanelHover:
             if (!app->panel.isOpen()) {
                 if (app->isFollowMode()) app->layout(app->currentMonitor());
@@ -470,9 +590,26 @@ struct Application {
         case PanelShelfCountChanged:
             app->syncEdgeVisuals();
             return 0;
+        case PanelDragAutoRemoveChanged:
+            app->dragAutoRemove = p != 0;
+            app->dragAutoRemoveSec = std::clamp<int>(static_cast<int>(l), 1, 3600);
+            app->panel.syncDragAutoRemove(app->dragAutoRemove, app->dragAutoRemoveSec);
+            app->saveSettings();
+            return 0;
         case WM_TIMER:
             if (p == awakeTimerId) app->pulseAntiIdle();
             else if (p == followTimerId) app->onFollowTimer();
+            else if (p == expireTimerId) {
+                bool shelfChanged = false, clipChanged = false;
+                const bool pending = app->store.hasPendingExpiry();
+                if (pending) {
+                    app->store.purgeExpired(GetTickCount64(), shelfChanged, clipChanged);
+                    if (shelfChanged || clipChanged || app->panel.isOpen()) {
+                        app->panel.refresh();
+                        if (shelfChanged) app->syncEdgeVisuals();
+                    }
+                }
+            }
             return 0;
         case WM_CLIPBOARDUPDATE: app->captureClipboard(); return 0;
         case WM_HOTKEY: if (p == shortcutId) app->toggle(true); return 0;
@@ -505,7 +642,10 @@ struct Application {
     ~Application() {
         g_appInstance = nullptr;
         if (foregroundHook) UnhookWinEvent(foregroundHook);
-        if (controller) KillTimer(controller, followTimerId);
+        if (controller) {
+            KillTimer(controller, followTimerId);
+            KillTimer(controller, expireTimerId);
+        }
         if (keepAwake) {
             if (controller) KillTimer(controller, awakeTimerId);
             SetThreadExecutionState(ES_CONTINUOUS);
@@ -524,7 +664,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HANDLE guard = CreateMutexW(nullptr, FALSE, L"Local\\EdgeShelf.SingleInstance");
     if (!guard) return 1;
-    if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(guard); return 0; }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (HWND existing = FindWindowW(controllerClass, nullptr)) {
+            PostMessageW(existing, RevealFromRelaunch, 0, 0);
+        }
+        CloseHandle(guard);
+        return 0;
+    }
     if (FAILED(OleInitialize(nullptr))) { CloseHandle(guard); return 1; }
     int result = 1;
     {

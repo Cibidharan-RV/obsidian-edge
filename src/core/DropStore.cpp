@@ -75,6 +75,8 @@ const wchar_t* zoneToStr(WindowZone z) {
     switch (z) {
     case WindowZone::LeftHalf: return L"left";
     case WindowZone::RightHalf: return L"right";
+    case WindowZone::TopHalf: return L"top";
+    case WindowZone::BottomHalf: return L"bottom";
     case WindowZone::Full: return L"full";
     case WindowZone::Auto: default: return L"auto";
     }
@@ -83,6 +85,8 @@ const wchar_t* zoneToStr(WindowZone z) {
 WindowZone parseZoneStr(const std::wstring& s) {
     if (_wcsicmp(s.c_str(), L"left") == 0) return WindowZone::LeftHalf;
     if (_wcsicmp(s.c_str(), L"right") == 0) return WindowZone::RightHalf;
+    if (_wcsicmp(s.c_str(), L"top") == 0) return WindowZone::TopHalf;
+    if (_wcsicmp(s.c_str(), L"bottom") == 0) return WindowZone::BottomHalf;
     if (_wcsicmp(s.c_str(), L"full") == 0) return WindowZone::Full;
     return WindowZone::Auto;
 }
@@ -575,6 +579,7 @@ void DropStore::setShelfPinnedState(ShelfEntry& entry, bool pin) {
             }
         }
         entry.pinned = true;
+        entry.expireAtTick = 0;
     } else {
         entry.pinned = false;
         if (!pinnedFilesDir.empty() && entry.path.parent_path() == pinnedFilesDir) {
@@ -904,7 +909,9 @@ bool DropStore::cyclePairZone(size_t index, bool rightSide) {
     switch (target.zone) {
     case WindowZone::Auto: target.zone = WindowZone::LeftHalf; break;
     case WindowZone::LeftHalf: target.zone = WindowZone::RightHalf; break;
-    case WindowZone::RightHalf: target.zone = WindowZone::Full; break;
+    case WindowZone::RightHalf: target.zone = WindowZone::TopHalf; break;
+    case WindowZone::TopHalf: target.zone = WindowZone::BottomHalf; break;
+    case WindowZone::BottomHalf: target.zone = WindowZone::Full; break;
     case WindowZone::Full: target.zone = WindowZone::Auto; break;
     }
     return savePairs();
@@ -1056,6 +1063,7 @@ bool DropStore::allSelectedClipboardPinned() const {
 bool DropStore::toggleClipboardPin(size_t index) {
     if (index >= clipboard.size()) return false;
     clipboard[index].pinned = !clipboard[index].pinned;
+    if (clipboard[index].pinned) clipboard[index].expireAtTick = 0;
     return savePinned();
 }
 
@@ -1063,7 +1071,10 @@ bool DropStore::pinSelectedClipboard() {
     if (selectedClipboardCount() == 0) return false;
     const bool targetPin = !allSelectedClipboardPinned();
     for (auto& entry : clipboard) {
-        if (entry.selected) entry.pinned = targetPin;
+        if (entry.selected) {
+            entry.pinned = targetPin;
+            if (targetPin) entry.expireAtTick = 0;
+        }
     }
     return savePinned();
 }
@@ -1113,6 +1124,68 @@ size_t DropStore::moveSelectedClipboardToNotes() {
         ++it;
     }
     return count;
+}
+
+void DropStore::scheduleShelfExpire(const std::vector<std::filesystem::path>& paths, ULONGLONG expireAtTick) {
+    if (expireAtTick == 0 || paths.empty()) return;
+    for (auto& entry : shelf) {
+        if (entry.pinned) continue;
+        for (const auto& p : paths) {
+            if (_wcsicmp(entry.path.c_str(), p.c_str()) == 0) {
+                entry.expireAtTick = expireAtTick;
+                break;
+            }
+        }
+    }
+}
+
+void DropStore::scheduleClipboardExpire(const std::vector<std::wstring>& texts, ULONGLONG expireAtTick) {
+    if (expireAtTick == 0 || texts.empty()) return;
+    for (auto& entry : clipboard) {
+        if (entry.pinned) continue;
+        for (const auto& t : texts) {
+            if (entry.text == t) {
+                entry.expireAtTick = expireAtTick;
+                break;
+            }
+        }
+    }
+}
+
+bool DropStore::hasPendingExpiry() const {
+    for (const auto& entry : shelf) {
+        if (!entry.pinned && entry.expireAtTick != 0) return true;
+    }
+    for (const auto& entry : clipboard) {
+        if (!entry.pinned && entry.expireAtTick != 0) return true;
+    }
+    return false;
+}
+
+size_t DropStore::purgeExpired(ULONGLONG nowTick, bool& shelfChanged, bool& clipChanged) {
+    shelfChanged = false;
+    clipChanged = false;
+    size_t removed = 0;
+    for (auto it = shelf.begin(); it != shelf.end();) {
+        if (!it->pinned && it->expireAtTick != 0 && nowTick >= it->expireAtTick) {
+            if (it->temporary) DeleteFileW(it->path.c_str());
+            it = shelf.erase(it);
+            shelfChanged = true;
+            ++removed;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = clipboard.begin(); it != clipboard.end();) {
+        if (!it->pinned && it->expireAtTick != 0 && nowTick >= it->expireAtTick) {
+            it = clipboard.erase(it);
+            clipChanged = true;
+            ++removed;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
 }
 
 DropStore::~DropStore() {

@@ -7,7 +7,8 @@ add_executable(EdgeShelf WIN32
   src/main.cpp src/core/DropStore.cpp src/core/WindowPairs.cpp
   src/core/ZipArchive.cpp src/core/DisplayMonitors.cpp src/core/AppSettings.cpp
   src/ui/PanelWindow.cpp src/ui/Renderer.cpp
-  src/ui/EdgeSensorWindow.cpp src/ui/TrayIcon.cpp src/ole/DropTarget.cpp)
+  src/ui/EdgeSensorWindow.cpp src/ui/TrayIcon.cpp src/ole/DropTarget.cpp
+  resources/EdgeShelf.rc resources/EdgeShelf.manifest)
 target_compile_features(EdgeShelf PRIVATE cxx_std_20)
 target_compile_definitions(EdgeShelf PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(EdgeShelf PRIVATE /W4 /permissive- /utf-8)

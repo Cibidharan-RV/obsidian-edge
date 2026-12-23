@@ -60,6 +60,8 @@ enum class HitKind {
     SettingsHotkeyRecord,
     SettingsHotkeyPreset,
     SettingsCaptureClipboard,
+    SettingsDragAutoRemoveToggle,
+    SettingsDragAutoRemoveSec,
     SettingsKeepAwakeToggle,
     SettingsAwakePower,
     SettingsAwakeAntiIdle,
@@ -78,6 +80,7 @@ enum class HitKind {
     ShelfCycleFilter,
     ShelfPinItem,
     ShelfPinSelected,
+    ShelfCopySelected,
     ShelfRename,
     ShelfRemove,
     ShelfInvert,
@@ -90,6 +93,8 @@ enum class HitKind {
     ClipboardPinItem,
     ClipboardPinSelected,
     ClipboardMoveToNotes,
+    ClipboardCopyItem,
+    ClipboardOpenUrl,
     ClipboardSaveItemToFile,
     ClipboardSaveSelectedToFile,
     ClipboardRemove,
@@ -159,6 +164,7 @@ struct PanelViewState {
     bool dragOverZip{};
     int renamingShelfIndex{-1};
     int viewingClipboardIndex{-1};
+    int focusedIndex{-1};
     bool dockOverlayOpen{};
     SettingsDropdown openDropdown{SettingsDropdown::None};
     TextExportSource textExportSource{TextExportSource::None};
@@ -167,6 +173,9 @@ struct PanelViewState {
     int panelWidthDip{332};
     bool hoverToOpen{};
     bool zipBusy{};
+    bool dragAutoRemove{};
+    int dragAutoRemoveSec{30};
+    bool editingAutoRemoveSec{};
     OriginFilter shelfFilter{OriginFilter::All};
     OriginFilter clipboardFilter{OriginFilter::All};
     std::wstring monitorPref{L"Primary"};
@@ -196,6 +205,7 @@ class Renderer {
         Ptr<ID2D1Bitmap> bitmap;
         bool isVisualPreview{};
         bool loading{};
+        bool missing{};
         std::wstring subtitle;
     };
 
@@ -229,6 +239,7 @@ class Renderer {
     D2D1_RECT_F clipboardViewerRect{};
     D2D1_RECT_F notesEditorRect{};
     D2D1_RECT_F textExportRect{};
+    D2D1_RECT_F autoRemoveSecRect{};
     D2D1_RECT_F settingsAnchorRect{};
     std::unordered_map<std::wstring, PreviewCacheItem> shelfPreviews;
     std::unordered_map<std::wstring, Ptr<ID2D1Bitmap>> appIcons;
@@ -281,6 +292,7 @@ public:
     D2D1_RECT_F clipViewRect() const { return clipboardViewerRect; }
     D2D1_RECT_F notesRect() const { return notesEditorRect; }
     D2D1_RECT_F exportNameRect() const { return textExportRect; }
+    D2D1_RECT_F autoRemoveTimerRect() const { return autoRemoveSecRect; }
     static int hit(float x, float y, float width);
     ~Renderer();
 };

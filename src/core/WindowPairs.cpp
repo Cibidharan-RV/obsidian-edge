@@ -115,12 +115,15 @@ RECT computeZoneRect(RECT monWork, WindowZone zone, bool isRightSlot) {
     const WindowZone effective = (zone == WindowZone::Auto)
         ? (isRightSlot ? WindowZone::RightHalf : WindowZone::LeftHalf)
         : zone;
-    const LONG mid = monWork.left + (monWork.right - monWork.left) / 2;
+    const LONG midX = monWork.left + (monWork.right - monWork.left) / 2;
+    const LONG midY = monWork.top + (monWork.bottom - monWork.top) / 2;
     switch (effective) {
     case WindowZone::Full: return monWork;
-    case WindowZone::LeftHalf: return {monWork.left, monWork.top, mid, monWork.bottom};
-    case WindowZone::RightHalf: return {mid, monWork.top, monWork.right, monWork.bottom};
-    case WindowZone::Auto: default: return {monWork.left, monWork.top, mid, monWork.bottom};
+    case WindowZone::LeftHalf: return {monWork.left, monWork.top, midX, monWork.bottom};
+    case WindowZone::RightHalf: return {midX, monWork.top, monWork.right, monWork.bottom};
+    case WindowZone::TopHalf: return {monWork.left, monWork.top, monWork.right, midY};
+    case WindowZone::BottomHalf: return {monWork.left, midY, monWork.right, monWork.bottom};
+    case WindowZone::Auto: default: return {monWork.left, monWork.top, midX, monWork.bottom};
     }
 }
 
@@ -172,6 +175,8 @@ std::wstring formatTargetPlacementBadge(const WindowTarget& target, bool isRight
     const wchar_t* zLabel = L"Left";
     if (target.zone == WindowZone::Auto) zLabel = isRightSlot ? L"Auto:R" : L"Auto:L";
     else if (effective == WindowZone::RightHalf) zLabel = L"Right";
+    else if (effective == WindowZone::TopHalf) zLabel = L"Top";
+    else if (effective == WindowZone::BottomHalf) zLabel = L"Bottom";
     else if (effective == WindowZone::Full) zLabel = L"Full";
     return monLabel + L" \u00B7 " + zLabel;
 }
@@ -194,7 +199,9 @@ void cycleTargetZone(WindowTarget& target) {
     switch (target.zone) {
     case WindowZone::Auto: target.zone = WindowZone::LeftHalf; break;
     case WindowZone::LeftHalf: target.zone = WindowZone::RightHalf; break;
-    case WindowZone::RightHalf: target.zone = WindowZone::Full; break;
+    case WindowZone::RightHalf: target.zone = WindowZone::TopHalf; break;
+    case WindowZone::TopHalf: target.zone = WindowZone::BottomHalf; break;
+    case WindowZone::BottomHalf: target.zone = WindowZone::Full; break;
     case WindowZone::Full: target.zone = WindowZone::Auto; break;
     }
 }
@@ -277,7 +284,8 @@ bool isPairWindowOpen(const WindowTarget& target, const std::vector<LiveWindow>&
     return findMatchingWindow(target, live, nullptr) != nullptr;
 }
 
-bool activateAndTilePair(WindowPair& pair, RECT fallbackWorkArea) {
+bool startActivateAndTilePair(WindowPair& pair, RECT fallbackWorkArea, bool& needsRetry) {
+    needsRetry = false;
     auto live = enumerateOpenWindows();
     HWND leftHwnd = findMatchingWindow(pair.left, live, nullptr);
     HWND rightHwnd = findMatchingWindow(pair.right, live, leftHwnd);
@@ -292,16 +300,7 @@ bool activateAndTilePair(WindowPair& pair, RECT fallbackWorkArea) {
     launchIfMissing(leftHwnd, pair.left);
     launchIfMissing(rightHwnd, pair.right);
 
-    if (launchedAny) {
-        for (int attempt = 0; attempt < 8 && (!leftHwnd || !rightHwnd); ++attempt) {
-            Sleep(60);
-            live = enumerateOpenWindows();
-            if (!leftHwnd) leftHwnd = findMatchingWindow(pair.left, live, rightHwnd);
-            if (!rightHwnd) rightHwnd = findMatchingWindow(pair.right, live, leftHwnd);
-        }
-    }
-
-    if (!leftHwnd && !rightHwnd) return false;
+    if (!leftHwnd && !rightHwnd && !launchedAny) return false;
 
     const auto monitors = enumerateMonitors();
     const RECT leftMonWork = resolveTargetWorkArea(pair.left, monitors, fallbackWorkArea);
@@ -316,7 +315,42 @@ bool activateAndTilePair(WindowPair& pair, RECT fallbackWorkArea) {
         pair.right.lastHwnd = rightHwnd;
     }
 
+    if (launchedAny && (!leftHwnd || !rightHwnd)) {
+        needsRetry = true;
+        return true;
+    }
+
     if (rightHwnd) SetForegroundWindow(rightHwnd);
     if (leftHwnd) SetForegroundWindow(leftHwnd);
+    return true;
+}
+
+bool pollAndTilePendingPair(WindowPair& pair, RECT fallbackWorkArea) {
+    const auto live = enumerateOpenWindows();
+    HWND leftHwnd = findMatchingWindow(pair.left, live, nullptr);
+    HWND rightHwnd = findMatchingWindow(pair.right, live, leftHwnd);
+    if (!leftHwnd || !rightHwnd) return false;
+
+    const auto monitors = enumerateMonitors();
+    const RECT leftMonWork = resolveTargetWorkArea(pair.left, monitors, fallbackWorkArea);
+    const RECT rightMonWork = resolveTargetWorkArea(pair.right, monitors, fallbackWorkArea);
+    placeWindowOnTarget(leftHwnd, leftMonWork, pair.left.zone, false);
+    placeWindowOnTarget(rightHwnd, rightMonWork, pair.right.zone, true);
+    pair.left.lastHwnd = leftHwnd;
+    pair.right.lastHwnd = rightHwnd;
+    SetForegroundWindow(rightHwnd);
+    SetForegroundWindow(leftHwnd);
+    return true;
+}
+
+bool activateAndTilePair(WindowPair& pair, RECT fallbackWorkArea) {
+    bool needsRetry = false;
+    if (!startActivateAndTilePair(pair, fallbackWorkArea, needsRetry)) return false;
+    if (needsRetry) {
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            Sleep(60);
+            if (pollAndTilePendingPair(pair, fallbackWorkArea)) break;
+        }
+    }
     return true;
 }

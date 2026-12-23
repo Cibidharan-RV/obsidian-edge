@@ -102,6 +102,7 @@ std::wstring headerHintText(const PanelViewState& view) {
     case HitKind::ShelfCycleFilter:
     case HitKind::ClipboardCycleFilter: return L"Filter items: All / Dropped / Auto-copied";
     case HitKind::ShelfPinSelected: return L"Pin or unpin selected Shelf items";
+    case HitKind::ShelfCopySelected: return L"Copy selected files to clipboard (Ctrl+V)";
     case HitKind::ShelfInvert: return L"Invert Shelf selection";
     case HitKind::ShelfClear: return L"Remove selected (or clear unpinned Shelf items)";
     case HitKind::ShelfZip: return view.zipBusy ? L"Creating zip archive..." : L"Drop files or zip selected Shelf items";
@@ -109,6 +110,8 @@ std::wstring headerHintText(const PanelViewState& view) {
     case HitKind::ShelfRename: return L"Rename destination filename (no disk copy)";
     case HitKind::ShelfRemove: return L"Remove from Shelf";
     case HitKind::ClipboardCopySelected: return L"Copy selected entries in numbered order";
+    case HitKind::ClipboardCopyItem: return L"Copy snippet to clipboard";
+    case HitKind::ClipboardOpenUrl: return L"Open link in browser";
     case HitKind::ClipboardMoveToNotes: return L"Move selected entries to Notes";
     case HitKind::ClipboardSaveSelectedToFile:
     case HitKind::ClipboardSaveItemToFile:
@@ -140,7 +143,9 @@ std::wstring headerHintText(const PanelViewState& view) {
     case HitKind::PairsCardLeftMonitor:
     case HitKind::PairsCardRightMonitor: return L"Cycle monitor target (Auto, M1, M2...)";
     case HitKind::PairsCardLeftZone:
-    case HitKind::PairsCardRightZone: return L"Cycle window snap zone (Auto, Left, Right, Full)";
+    case HitKind::PairsCardRightZone: return L"Cycle window snap zone (Auto, Left, Right, Top, Bottom, Full)";
+    case HitKind::SettingsDragAutoRemoveToggle: return L"Auto-remove unpinned items after dragging out";
+    case HitKind::SettingsDragAutoRemoveSec: return L"Click to edit removal timer in seconds (1-3600)";
     default: return {};
     }
 }
@@ -156,7 +161,7 @@ const wchar_t* filterChipLabel(OriginFilter f) {
 const wchar_t* originPrefix(ItemOrigin origin) {
     switch (origin) {
     case ItemOrigin::SystemCopy: return L"Auto";
-    case ItemOrigin::Generated: return L"File";
+    case ItemOrigin::Generated: return L"Created";
     case ItemOrigin::ManualDrop: default: return L"Drop";
     }
 }
@@ -164,9 +169,44 @@ const wchar_t* originPrefix(ItemOrigin origin) {
 UINT32 originRailColor(ItemOrigin origin, const ThemeColors& c) {
     switch (origin) {
     case ItemOrigin::SystemCopy: return c.autoTint;
-    case ItemOrigin::Generated: return c.renamedTint;
-    case ItemOrigin::ManualDrop: default: return c.accent;
+    case ItemOrigin::Generated: return c.createdTint;
+    case ItemOrigin::ManualDrop: default: return c.dropTint;
     }
+}
+
+bool isHttpUrl(const std::wstring& raw) {
+    size_t start = 0, end = raw.size();
+    while (start < end && (raw[start] == L' ' || raw[start] == L'\t' || raw[start] == L'\r' || raw[start] == L'\n')) ++start;
+    while (end > start && (raw[end - 1] == L' ' || raw[end - 1] == L'\t' || raw[end - 1] == L'\r' || raw[end - 1] == L'\n')) --end;
+    if (end <= start) return false;
+    const std::wstring_view sv(raw.data() + start, end - start);
+    if (sv.find_first_of(L" \t\r\n") != std::wstring_view::npos) return false;
+    return (sv.size() > 7 && _wcsnicmp(sv.data(), L"http://", 7) == 0) ||
+           (sv.size() > 8 && _wcsnicmp(sv.data(), L"https://", 8) == 0);
+}
+
+bool parseHexColorSnippet(const std::wstring& raw, UINT32& outRgb) {
+    size_t start = 0, end = raw.size();
+    while (start < end && (raw[start] == L' ' || raw[start] == L'\t' || raw[start] == L'\r' || raw[start] == L'\n')) ++start;
+    while (end > start && (raw[end - 1] == L' ' || raw[end - 1] == L'\t' || raw[end - 1] == L'\r' || raw[end - 1] == L'\n')) --end;
+    if (end - start != 7 || raw[start] != L'#') return false;
+    UINT32 val = 0;
+    for (size_t i = start + 1; i < end; ++i) {
+        const wchar_t ch = raw[i];
+        val <<= 4;
+        if (ch >= L'0' && ch <= L'9') val |= static_cast<UINT32>(ch - L'0');
+        else if (ch >= L'a' && ch <= L'f') val |= static_cast<UINT32>(10 + ch - L'a');
+        else if (ch >= L'A' && ch <= L'F') val |= static_cast<UINT32>(10 + ch - L'A');
+        else return false;
+    }
+    outRgb = val;
+    return true;
+}
+
+std::wstring formatRemainingSecs(ULONGLONG expireAtTick, ULONGLONG nowTick) {
+    if (expireAtTick == 0) return {};
+    const ULONGLONG rem = (expireAtTick > nowTick) ? ((expireAtTick - nowTick + 999ULL) / 1000ULL) : 0ULL;
+    return std::to_wstring(rem) + L"s";
 }
 
 bool decodeWicToBgra(IWICImagingFactory* wicFactory, IWICBitmapSource* source,
@@ -549,15 +589,15 @@ const Renderer::PreviewCacheItem* Renderer::getShelfPreview(const ShelfEntry& en
     for (auto& ch : extLabel) ch = static_cast<wchar_t>(std::towupper(ch));
 
     item.isVisualPreview = exists && !isDir && isImageExtension(ext);
-    item.loading = true;
+    item.loading = exists;
+    item.missing = !exists;
     if (isDir) {
         item.subtitle = L"Folder";
     } else if (exists) {
         item.subtitle = extLabel.empty() ? formatBytes(fileBytes)
                                          : (extLabel + L"  \u2022  " + formatBytes(fileBytes));
     } else {
-        item.subtitle = entry.path.parent_path().filename().wstring();
-        if (item.subtitle.empty()) item.subtitle = L"File";
+        item.subtitle = L"Missing";
     }
 
     auto [inserted, _] = shelfPreviews.emplace(key, std::move(item));
@@ -861,7 +901,7 @@ void Renderer::paintDockOverlay(float w, float h, const PanelViewState& view, fl
     const float rowH = 36.f;
     const float cardPad = 6.f;
     const float gap = 10.f;
-    const float behaviorH = headerH + 4.f * rowH + cardPad;
+    const float behaviorH = headerH + 5.f * rowH + cardPad;
     const float positionH = headerH + 4.f * rowH + cardPad;
     const float appearanceH = headerH + 2.f * rowH + cardPad;
     const float totalHeight = behaviorH + gap + positionH + gap + appearanceH + 12.f;
@@ -908,6 +948,24 @@ void Renderer::paintDockOverlay(float w, float h, const PanelViewState& view, fl
         label(L"Capture System Copy", smallTrim.Get(), {18, ry, ctrlLeft - 6.f, ry + rowH}, c.primary);
         toggleSwitch({ctrlLeft, ry, ctrlRight, ry + rowH}, view.captureClipboard,
                      {HitKind::SettingsCaptureClipboard, -1}, view);
+        ry += rowH;
+
+        // Drag Auto-Remove timer + toggle
+        label(L"Drag Auto-Remove", smallTrim.Get(), {18, ry, ctrlLeft - 6.f, ry + rowH}, c.primary);
+        const D2D1_RECT_F secBox{ctrlLeft, ry + 5.f, ctrlRight - 46.f, ry + rowH - 5.f};
+        if (view.editingAutoRemoveSec) {
+            autoRemoveSecRect = secBox;
+            brush->SetColor(D2D1::ColorF(c.surfaceAlt));
+            target->FillRoundedRectangle(D2D1::RoundedRect(secBox, 5, 5), brush.Get());
+            brush->SetColor(D2D1::ColorF(c.accent));
+            target->DrawRoundedRectangle(D2D1::RoundedRect(secBox, 5, 5), brush.Get(), 1.2f);
+        } else {
+            wchar_t secBuf[24]{};
+            swprintf_s(secBuf, L"%d s", view.dragAutoRemoveSec);
+            button(secBox, secBuf, {HitKind::SettingsDragAutoRemoveSec, -1}, view, false, true);
+        }
+        toggleSwitch({ctrlRight - 40.f, ry, ctrlRight, ry + rowH}, view.dragAutoRemove,
+                     {HitKind::SettingsDragAutoRemoveToggle, -1}, view);
         ry += rowH;
 
         // Keep Screen Awake
@@ -1055,7 +1113,8 @@ void Renderer::paintShelf(HWND hwnd, float w, float h, const DropStore& store, c
     if (selCount > 0) {
         iconButton({10, 46, 36, 70}, L"\uE711", {HitKind::ShelfCancelSelection, -1}, view);
         swprintf_s(countBuf, L"%zu/%zu sel", selCount, store.shelf.size());
-        label(countBuf, smallTrim.Get(), {42, 46, w - 108, 70}, c.primary);
+        label(countBuf, smallTrim.Get(), {42, 46, w - 140, 70}, c.primary);
+        iconButton({w - 137, 46, w - 109, 70}, L"\uE8C8", {HitKind::ShelfCopySelected, -1}, view, true);
     } else {
         swprintf_s(countBuf, L"%zu %s", store.shelf.size(),
                    store.shelf.size() == 1 ? L"item" : L"items");
@@ -1103,6 +1162,7 @@ void Renderer::paintShelf(HWND hwnd, float w, float h, const DropStore& store, c
     }
 
     target->PushAxisAlignedClip({1, listTop - 2, w - 1, listBottom}, D2D1_ANTIALIAS_MODE_ALIASED);
+    const ULONGLONG nowTick = GetTickCount64();
     for (const auto& card : cards) {
         const float y = listTop + card.y - scroll;
         const float cardH = card.height;
@@ -1112,6 +1172,7 @@ void Renderer::paintShelf(HWND hwnd, float w, float h, const DropStore& store, c
         const size_t i = card.storeIndex;
         const int idx = static_cast<int>(i);
         const auto& entry = store.shelf[i];
+        const bool isFocused = (view.focusedIndex == idx);
         const bool cardHovered = (view.contentHover.kind == HitKind::ShelfCard ||
                                   view.contentHover.kind == HitKind::ShelfToggleSelect ||
                                   view.contentHover.kind == HitKind::ShelfPinItem ||
@@ -1122,23 +1183,32 @@ void Renderer::paintShelf(HWND hwnd, float w, float h, const DropStore& store, c
 
         brush->SetColor(D2D1::ColorF(entry.selected ? c.selected : (cardHovered ? c.hover : c.surface)));
         target->FillRoundedRectangle(D2D1::RoundedRect(cardRect, 6, 6), brush.Get());
-        brush->SetColor(D2D1::ColorF(entry.selected ? c.accent : (entry.pinned ? c.pinnedBorder : (cardHovered ? c.secondary : c.border))));
-        target->DrawRoundedRectangle(D2D1::RoundedRect(cardRect, 6, 6), brush.Get(), (entry.selected || entry.pinned) ? 1.4f : 1.f);
+        brush->SetColor(D2D1::ColorF((entry.selected || isFocused) ? c.accent : (entry.pinned ? c.pinnedBorder : (cardHovered ? c.secondary : c.border))));
+        target->DrawRoundedRectangle(D2D1::RoundedRect(cardRect, 6, 6), brush.Get(), (entry.selected || entry.pinned || isFocused) ? 1.5f : 1.f);
         // Origin indicator rail (left edge)
-        brush->SetColor(D2D1::ColorF(originRailColor(entry.origin, c), entry.origin == ItemOrigin::SystemCopy ? 0.95f : 0.65f));
-        target->FillRoundedRectangle(D2D1::RoundedRect({cardRect.left + 2.f, cardRect.top + 8.f, cardRect.left + 4.8f, cardRect.bottom - 8.f}, 1.4f, 1.4f),
+        const UINT32 originColor = originRailColor(entry.origin, c);
+        brush->SetColor(D2D1::ColorF(originColor, 0.95f));
+        target->FillRoundedRectangle(D2D1::RoundedRect({cardRect.left + 2.f, cardRect.top + 8.f, cardRect.left + 5.f, cardRect.bottom - 8.f}, 1.5f, 1.5f),
                                      brush.Get());
         pushZone(cardRect, HitKind::ShelfCard, idx);
 
         const std::wstring name = entry.effectiveName();
         const auto* preview = card.preview;
-        std::wstring subtitle = preview ? preview->subtitle : L"";
+        const bool isMissing = preview && preview->missing;
+        std::wstring detail = preview ? preview->subtitle : L"";
         if (entry.isRenamed()) {
             const std::wstring orig = entry.path.filename().wstring();
-            subtitle = L"Dest: " + name + (orig.empty() ? L"" : (L" (from " + orig + L")"));
-        } else {
-            subtitle = std::wstring(originPrefix(entry.origin)) + (subtitle.empty() ? L"" : (L"  \u2022  " + subtitle));
+            detail = L"Dest: " + name + (orig.empty() ? L"" : (L" (from " + orig + L")"));
         }
+        const std::wstring remStr = (!entry.pinned && entry.expireAtTick > 0)
+            ? formatRemainingSecs(entry.expireAtTick, nowTick)
+            : std::wstring{};
+        if (!remStr.empty()) {
+            detail = detail.empty() ? remStr : (detail + L"  \u2022  " + remStr);
+        }
+
+        const wchar_t* tagText = originPrefix(entry.origin);
+        const float tagW = (entry.origin == ItemOrigin::Generated) ? 46.f : 32.f;
 
         if (preview && preview->isVisualPreview && (preview->bitmap || preview->loading)) {
             const D2D1_RECT_F thumbBox{18, y + 6, w - 16, y + 104};
@@ -1159,8 +1229,10 @@ void Renderer::paintShelf(HWND hwnd, float w, float h, const DropStore& store, c
             const D2D1_RECT_F nameRect{18, y + 108, w - 16, y + 128};
             if (view.renamingShelfIndex == idx) activeRenameRect = nameRect;
             else label(name.c_str(), leftTrim.Get(), nameRect, entry.isRenamed() ? c.renamedTint : c.primary);
-            label(subtitle.c_str(), smallTrim.Get(), {18, y + 127, w - 16, y + 146},
-                  entry.origin == ItemOrigin::SystemCopy ? c.autoTint : c.secondary);
+            label(tagText, badgeFont.Get(), {18, y + 127, 18 + tagW, y + 146}, originColor);
+            const std::wstring sepDetail = detail.empty() ? L"" : (L"\u2022  " + detail);
+            label(sepDetail.c_str(), smallTrim.Get(), {20 + tagW, y + 127, w - 16, y + 146},
+                  isMissing ? 0xEF4444u : (remStr.empty() ? c.secondary : c.createdTint));
         } else {
             const D2D1_RECT_F chkRect{18, y + 23, 36, y + 41};
             const bool chkHov = view.contentHover.kind == HitKind::ShelfToggleSelect && view.contentHover.index == idx;
@@ -1174,14 +1246,21 @@ void Renderer::paintShelf(HWND hwnd, float w, float h, const DropStore& store, c
                                                   preview->bitmap->GetSize());
                 target->DrawBitmap(preview->bitmap.Get(), fit, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             } else {
-                label(L"\uE8A5", icons.Get(), iconBox, c.secondary);
+                label(isMissing ? L"\uE7BA" : L"\uE8A5", icons.Get(), iconBox, isMissing ? 0xEF4444u : c.secondary);
             }
 
-            const D2D1_RECT_F nameRect{90, y + 11, w - 88, y + 31};
+            float nameRight = w - 16.f;
+            if (cardHovered) nameRight = entry.pinned ? (w - 64.f) : (w - 88.f);
+            else if (entry.pinned && entry.isRenamed()) nameRight = w - 64.f;
+            else if (entry.pinned || entry.isRenamed()) nameRight = w - 42.f;
+
+            const D2D1_RECT_F nameRect{90, y + 11, nameRight, y + 31};
             if (view.renamingShelfIndex == idx) activeRenameRect = {90, y + 10, w - 16, y + 32};
             else label(name.c_str(), leftTrim.Get(), nameRect, entry.isRenamed() ? c.renamedTint : c.primary);
-            label(subtitle.c_str(), smallTrim.Get(), {90, y + 32, w - 16, y + 52},
-                  entry.origin == ItemOrigin::SystemCopy ? c.autoTint : c.secondary);
+            label(tagText, badgeFont.Get(), {90, y + 32, 90 + tagW, y + 52}, originColor);
+            const std::wstring sepDetail = detail.empty() ? L"" : (L"\u2022  " + detail);
+            label(sepDetail.c_str(), smallTrim.Get(), {92 + tagW, y + 32, w - 16, y + 52},
+                  isMissing ? 0xEF4444u : (remStr.empty() ? c.secondary : c.createdTint));
         }
 
         const D2D1_RECT_F pinRect = entry.pinned
@@ -1318,6 +1397,7 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
     }
 
     target->PushAxisAlignedClip({1, listTop - 2, w - 1, listBottom}, D2D1_ANTIALIAS_MODE_ALIASED);
+    const ULONGLONG nowTick = GetTickCount64();
     for (size_t vi = 0; vi < visibleIndices.size(); ++vi) {
         const float y = listTop + stride * static_cast<float>(vi) - scroll;
         if (y + 48.f < listTop) continue;
@@ -1325,8 +1405,14 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
         const size_t i = visibleIndices[vi];
         const int idx = static_cast<int>(i);
         const auto& entry = store.clipboard[i];
+        const bool isFocused = (view.focusedIndex == idx);
+        const bool isUrl = isHttpUrl(entry.text);
+        UINT32 hexColor{};
+        const bool isHex = parseHexColorSnippet(entry.text, hexColor);
         const bool cardHovered = (view.contentHover.kind == HitKind::ClipboardItem ||
                                   view.contentHover.kind == HitKind::ClipboardToggleSelect ||
+                                  view.contentHover.kind == HitKind::ClipboardCopyItem ||
+                                  view.contentHover.kind == HitKind::ClipboardOpenUrl ||
                                   view.contentHover.kind == HitKind::ClipboardPinItem ||
                                   view.contentHover.kind == HitKind::ClipboardSaveItemToFile ||
                                   view.contentHover.kind == HitKind::ClipboardRemove) &&
@@ -1334,11 +1420,12 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
         const D2D1_RECT_F cardRect{10, y, w - 10, y + 48.f};
         brush->SetColor(D2D1::ColorF(entry.selected ? c.selected : (cardHovered ? c.hover : c.surface)));
         target->FillRoundedRectangle(D2D1::RoundedRect(cardRect, 6, 6), brush.Get());
-        brush->SetColor(D2D1::ColorF(entry.selected ? c.accent : (entry.pinned ? c.pinnedBorder : (cardHovered ? c.secondary : c.border))));
-        target->DrawRoundedRectangle(D2D1::RoundedRect(cardRect, 6, 6), brush.Get(), (entry.selected || entry.pinned) ? 1.4f : 1.f);
+        brush->SetColor(D2D1::ColorF((entry.selected || isFocused) ? c.accent : (entry.pinned ? c.pinnedBorder : (cardHovered ? c.secondary : c.border))));
+        target->DrawRoundedRectangle(D2D1::RoundedRect(cardRect, 6, 6), brush.Get(), (entry.selected || entry.pinned || isFocused) ? 1.5f : 1.f);
         // Origin indicator rail (left edge)
-        brush->SetColor(D2D1::ColorF(originRailColor(entry.origin, c), entry.origin == ItemOrigin::SystemCopy ? 0.95f : 0.65f));
-        target->FillRoundedRectangle(D2D1::RoundedRect({cardRect.left + 2.f, cardRect.top + 8.f, cardRect.left + 4.8f, cardRect.bottom - 8.f}, 1.4f, 1.4f),
+        const UINT32 originColor = originRailColor(entry.origin, c);
+        brush->SetColor(D2D1::ColorF(originColor, 0.95f));
+        target->FillRoundedRectangle(D2D1::RoundedRect({cardRect.left + 2.f, cardRect.top + 8.f, cardRect.left + 5.f, cardRect.bottom - 8.f}, 1.5f, 1.5f),
                                      brush.Get());
         pushZone(cardRect, HitKind::ClipboardItem, idx);
 
@@ -1347,48 +1434,98 @@ void Renderer::paintClipboard(float w, float h, const DropStore& store, const Pa
         const int rank = entry.selected ? store.clipboardSelectionRank(i) : 0;
         checkbox(chkRect, entry.selected, chkHov, HitKind::ClipboardToggleSelect, idx, c, rank);
 
-        const std::wstring preview = singleLineSnippet(entry.text);
-        label(preview.c_str(), leftTrim.Get(), {44, y + 6, w - 90, y + 28}, c.primary);
-        wchar_t meta[64]{};
-        if (entry.pinned) {
-            swprintf_s(meta, L"Pinned  \u2022  %s  \u2022  %zu chars", originPrefix(entry.origin), entry.text.size());
-        } else {
-            swprintf_s(meta, L"%s  \u2022  %zu chars", originPrefix(entry.origin), entry.text.size());
+        // Compute dynamic right boundary so unhovered snippets extend ALL the way to the right edge.
+        float btnRight = w - 14.f;
+        const float btnGap = 24.f;
+        D2D1_RECT_F remRect{}, saveRect{}, pinRect{}, copyRect{}, urlRect{};
+        if (!entry.pinned) {
+            remRect = {btnRight - 20.f, y + 14, btnRight, y + 34};
+            btnRight -= btnGap;
         }
-        label(meta, smallTrim.Get(), {44, y + 26, w - 90, y + 44},
-              entry.origin == ItemOrigin::SystemCopy ? c.autoTint : c.secondary);
+        if (entry.pinned) {
+            pinRect = {btnRight - 20.f, y + 14, btnRight, y + 34};
+            btnRight -= btnGap;
+            saveRect = {btnRight - 20.f, y + 14, btnRight, y + 34};
+            btnRight -= btnGap;
+        } else {
+            saveRect = {btnRight - 20.f, y + 14, btnRight, y + 34};
+            btnRight -= btnGap;
+            pinRect = {btnRight - 20.f, y + 14, btnRight, y + 34};
+            btnRight -= btnGap;
+        }
+        copyRect = {btnRight - 20.f, y + 14, btnRight, y + 34};
+        btnRight -= btnGap;
+        if (isUrl) {
+            urlRect = {btnRight - 20.f, y + 14, btnRight, y + 34};
+            btnRight -= btnGap;
+        }
 
-        const D2D1_RECT_F pinRect = entry.pinned
-            ? D2D1_RECT_F{w - 34, y + 14, w - 14, y + 34}
-            : D2D1_RECT_F{w - 82, y + 14, w - 62, y + 34};
-        const D2D1_RECT_F saveRect = entry.pinned
-            ? D2D1_RECT_F{w - 58, y + 14, w - 38, y + 34}
-            : D2D1_RECT_F{w - 58, y + 14, w - 38, y + 34};
-        const D2D1_RECT_F remRect{w - 34, y + 14, w - 14, y + 34};
+        const float textRight = cardHovered ? (btnRight - 2.f) : (entry.pinned ? (w - 40.f) : (w - 16.f));
+
+        const std::wstring preview = singleLineSnippet(entry.text);
+        label(preview.c_str(), leftTrim.Get(), {44, y + 6, textRight, y + 28}, c.primary);
+
+        const wchar_t* tagText = originPrefix(entry.origin);
+        const float tagW = (entry.origin == ItemOrigin::Generated) ? 46.f : 32.f;
+        float metaX = 44.f;
+        if (isHex) {
+            brush->SetColor(D2D1::ColorF(hexColor));
+            target->FillEllipse(D2D1::Ellipse({metaX + 4.5f, y + 35.f}, 4.5f, 4.5f), brush.Get());
+            brush->SetColor(D2D1::ColorF(c.border));
+            target->DrawEllipse(D2D1::Ellipse({metaX + 4.5f, y + 35.f}, 4.5f, 4.5f), brush.Get(), 0.8f);
+            metaX += 13.f;
+        }
+        label(tagText, badgeFont.Get(), {metaX, y + 26, std::min(textRight, metaX + tagW), y + 44}, originColor);
+        const std::wstring remStr = (!entry.pinned && entry.expireAtTick > 0)
+            ? formatRemainingSecs(entry.expireAtTick, nowTick)
+            : std::wstring{};
+        wchar_t meta[96]{};
+        if (entry.pinned) {
+            swprintf_s(meta, L"\u2022  Pinned  \u2022  %zu chars", entry.text.size());
+        } else if (!remStr.empty()) {
+            swprintf_s(meta, L"\u2022  %zu chars  \u2022  %s", entry.text.size(), remStr.c_str());
+        } else {
+            swprintf_s(meta, L"\u2022  %zu chars", entry.text.size());
+        }
+        if (metaX + tagW + 2.f < textRight) {
+            label(meta, smallTrim.Get(), {metaX + tagW + 2.f, y + 26, textRight, y + 44},
+                  remStr.empty() ? c.secondary : c.createdTint);
+        }
+
         const bool pinHover = view.contentHover.kind == HitKind::ClipboardPinItem && view.contentHover.index == idx;
         const bool saveHover = view.contentHover.kind == HitKind::ClipboardSaveItemToFile && view.contentHover.index == idx;
+        const bool copyHover = view.contentHover.kind == HitKind::ClipboardCopyItem && view.contentHover.index == idx;
+        const bool urlHover = view.contentHover.kind == HitKind::ClipboardOpenUrl && view.contentHover.index == idx;
         const bool remHover = view.contentHover.kind == HitKind::ClipboardRemove && view.contentHover.index == idx;
 
         if (entry.pinned || cardHovered || pinHover) {
             brush->SetColor(D2D1::ColorF(entry.pinned ? c.accent : (pinHover ? c.hover : c.surfaceAlt)));
             target->FillRoundedRectangle(D2D1::RoundedRect(pinRect, 4, 4), brush.Get());
             label(L"\uE718", smallIcons.Get(), pinRect, entry.pinned ? c.onAccent : (pinHover ? c.primary : c.secondary));
+            pushZone(pinRect, HitKind::ClipboardPinItem, idx);
         }
-        pushZone(pinRect, HitKind::ClipboardPinItem, idx);
-
         if (cardHovered || saveHover) {
             brush->SetColor(D2D1::ColorF(saveHover ? c.hover : c.surfaceAlt));
             target->FillRoundedRectangle(D2D1::RoundedRect(saveRect, 4, 4), brush.Get());
             label(L"\uE74E", smallIcons.Get(), saveRect, saveHover ? c.primary : c.secondary);
+            pushZone(saveRect, HitKind::ClipboardSaveItemToFile, idx);
         }
-        pushZone(saveRect, HitKind::ClipboardSaveItemToFile, idx);
-
-        if (!entry.pinned) {
-            if (cardHovered || remHover) {
-                brush->SetColor(D2D1::ColorF(remHover ? c.accent : c.surfaceAlt));
-                target->FillRoundedRectangle(D2D1::RoundedRect(remRect, 4, 4), brush.Get());
-                label(L"\uE894", smallIcons.Get(), remRect, remHover ? c.onAccent : c.secondary);
-            }
+        if (cardHovered || copyHover) {
+            brush->SetColor(D2D1::ColorF(copyHover ? c.accent : c.surfaceAlt));
+            target->FillRoundedRectangle(D2D1::RoundedRect(copyRect, 4, 4), brush.Get());
+            label(L"\uE8C8", smallIcons.Get(), copyRect, copyHover ? c.onAccent : c.secondary);
+            pushZone(copyRect, HitKind::ClipboardCopyItem, idx);
+        }
+        if (isUrl && (cardHovered || urlHover)) {
+            brush->SetColor(D2D1::ColorF(urlHover ? c.hover : c.surfaceAlt));
+            target->FillRoundedRectangle(D2D1::RoundedRect(urlRect, 4, 4), brush.Get());
+            label(L"\uE71B", smallIcons.Get(), urlRect, urlHover ? c.autoTint : c.secondary);
+            pushZone(urlRect, HitKind::ClipboardOpenUrl, idx);
+        }
+        if (!entry.pinned && (cardHovered || remHover)) {
+            brush->SetColor(D2D1::ColorF(remHover ? c.accent : c.surfaceAlt));
+            target->FillRoundedRectangle(D2D1::RoundedRect(remRect, 4, 4), brush.Get());
+            label(L"\uE894", smallIcons.Get(), remRect, remHover ? c.onAccent : c.secondary);
             pushZone(remRect, HitKind::ClipboardRemove, idx);
         }
     }
@@ -1450,6 +1587,8 @@ void Renderer::paintPairs(float w, float h, const DropStore& store, const PanelV
         switch (wt.zone) {
         case WindowZone::LeftHalf: return L"Left";
         case WindowZone::RightHalf: return L"Right";
+        case WindowZone::TopHalf: return L"Top";
+        case WindowZone::BottomHalf: return L"Bottom";
         case WindowZone::Full: return L"Full";
         case WindowZone::Auto: default: return isRightSlot ? L"Auto:R" : L"Auto:L";
         }
@@ -1592,10 +1731,11 @@ void Renderer::paintPairs(float w, float h, const DropStore& store, const PanelV
                                  view.contentHover.index == idx;
 
         const D2D1_RECT_F cardRect{10, y, w - 10, y + 88.f};
+        const bool isFocused = (view.focusedIndex == idx);
         brush->SetColor(D2D1::ColorF(p.selected ? c.selected : (cardHovered ? c.hover : c.surface)));
         target->FillRoundedRectangle(D2D1::RoundedRect(cardRect, 6, 6), brush.Get());
-        brush->SetColor(D2D1::ColorF(p.selected ? c.accent : (p.pinned ? c.pinnedBorder : (cardHovered ? c.secondary : c.border))));
-        target->DrawRoundedRectangle(D2D1::RoundedRect(cardRect, 6, 6), brush.Get(), (p.selected || p.pinned) ? 1.4f : 1.f);
+        brush->SetColor(D2D1::ColorF((p.selected || isFocused) ? c.accent : (p.pinned ? c.pinnedBorder : (cardHovered ? c.secondary : c.border))));
+        target->DrawRoundedRectangle(D2D1::RoundedRect(cardRect, 6, 6), brush.Get(), (p.selected || p.pinned || isFocused) ? 1.5f : 1.f);
         pushZone(cardRect, HitKind::PairsCard, idx);
 
         const D2D1_RECT_F chkRect{16, y + 8, 34, y + 26};
@@ -1702,6 +1842,7 @@ void Renderer::paint(HWND hwnd, UINT dpi, const PanelViewState& view, const Drop
     clipboardViewerRect = {};
     notesEditorRect = {};
     textExportRect = {};
+    autoRemoveSecRect = {};
     settingsAnchorRect = {};
     target->SetDpi(static_cast<float>(dpi), static_cast<float>(dpi));
     const auto [w, h] = target->GetSize();

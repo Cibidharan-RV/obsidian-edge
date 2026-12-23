@@ -18,6 +18,7 @@ struct ShelfEntry {
     bool pinned{};
     uint64_t selectionOrder{};
     ItemOrigin origin{ItemOrigin::ManualDrop};
+    ULONGLONG expireAtTick{};
 
     std::wstring effectiveName() const {
         if (!displayName.empty()) return displayName;
@@ -32,7 +33,7 @@ struct ShelfEntry {
     }
 };
 
-enum class WindowZone { Auto, LeftHalf, RightHalf, Full };
+enum class WindowZone { Auto, LeftHalf, RightHalf, TopHalf, BottomHalf, Full };
 
 struct WindowTarget {
     std::wstring title;
@@ -58,6 +59,7 @@ struct ClipboardEntry {
     bool pinned{};
     uint64_t selectionOrder{};
     ItemOrigin origin{ItemOrigin::ManualDrop};
+    ULONGLONG expireAtTick{};
 };
 
 class DropStore {
@@ -139,6 +141,11 @@ public:
     std::wstring joinedSelectedClipboard() const;
     bool moveClipboardEntryToNotes(size_t index);
     size_t moveSelectedClipboardToNotes();
+
+    void scheduleShelfExpire(const std::vector<std::filesystem::path>& paths, ULONGLONG expireAtTick);
+    void scheduleClipboardExpire(const std::vector<std::wstring>& texts, ULONGLONG expireAtTick);
+    bool hasPendingExpiry() const;
+    size_t purgeExpired(ULONGLONG nowTick, bool& shelfChanged, bool& clipChanged);
 
     static bool matchesOriginFilter(ItemOrigin origin, OriginFilter filter);
 
